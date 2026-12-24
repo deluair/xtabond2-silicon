@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "format": "XTB20001",
+  "files": [
+    {
+      "file": "data/abdata.csv",
+      "source_url": "https://www.stata-press.com/data/r18/abdata.dta",
+      "citation": "Arellano & Bond (1991, REStud); Blundell & Bond (1998, JoE); Windmeijer (2005, JoE)",
+      "rows": 1031,
+      "firms": 140,
+      "periods": 9,
+      "size_bytes": 107029,
+      "sha256": "3a999bdf085a37dc23ff81857ddd4ee1b150fe8b730e74d82f33020b5c2704ff",
+      "committed_in_git": true
+    },
+    {
+      "file": "data/abdata.bin",
+      "source_url": "https://www.stata-press.com/data/r18/abdata.dta",
+      "format": "XTB20001",
+      "G": 140,
+      "T": 9,
+      "P": 2,
+      "K_exog": 14,
+      "N_obs": 1031,
+      "size_bytes": 136160,
+      "sha256": "faee1e79c14bcfbed3bb0f363f4622a8ffc681256ea13817e449b06d27e397c0",
+      "committed_in_git": true
+    },
+    {
+      "file": "data/nlswork.bin",
+      "source_url": "https://www.stata-press.com/data/r18/nlswork.dta",
+      "citation": "National Longitudinal Survey of Young Women (NLSW 1968-1988, Stata Press public dataset)",
+      "format": "XTB20001",
+      "G": 4699,
+      "T": 15,
+      "P": 1,
+      "K_exog": 6,
+      "N_obs": 28101,
+      "size_bytes": 1910936,
+      "sha256": "f44b44d9a07b02020960dbb8d9e3897bf45c79ef518021f90e48375371af5fa7",
+      "committed_in_git": true
+    }
+  ]
+}

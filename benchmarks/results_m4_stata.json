@@ -1,0 +1,42 @@
+{
+  "machine": "Apple M4 (macOS arm64)",
+  "stata_ms": {
+    "abdata_diff_all": 15.2,
+    "abdata_sys_all": 12.6,
+    "abdata_sweep6": 70.6667,
+    "nlswork_diff_all": 135.3333,
+    "nlswork_sys_all": 147.6667
+  },
+  "native_ms": {
+    "abdata_diff": {
+      "xtabond2_arm64": 0.289125,
+      "xtabond2_c_m4": 0.310458,
+      "xtabond2_c_simd_m4": 0.306333
+    },
+    "abdata_sys": {
+      "xtabond2_arm64": 0.571,
+      "xtabond2_c_m4": 0.481875,
+      "xtabond2_c_simd_m4": 0.489667
+    },
+    "abdata_sweep": {
+      "xtabond2_arm64": 2.571417,
+      "xtabond2_c_m4": 2.305792,
+      "xtabond2_c_simd_m4": 2.213083
+    },
+    "nlswork_diff": {
+      "xtabond2_arm64": 11.555125,
+      "xtabond2_c_m4": 12.651667,
+      "xtabond2_c_simd_m4": 10.544
+    },
+    "nlswork_sys": {
+      "xtabond2_arm64": 20.528042,
+      "xtabond2_c_m4": 21.211583,
+      "xtabond2_c_simd_m4": 17.994417
+    },
+    "nlswork_sweep": {
+      "xtabond2_arm64": 68.549875,
+      "xtabond2_c_m4": 66.585625,
+      "xtabond2_c_simd_m4": 57.795833
+    }
+  }
+}

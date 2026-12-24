@@ -1,0 +1,138 @@
+{
+  "machine": "Apple M5 (macOS arm64)",
+  "trials": 7,
+  "workloads": {
+    "abdata_diff": {
+      "arm64": {
+        "compute_ms": 0.273708,
+        "e2e_ms": 3.217625,
+        "rss_mib": 1.969
+      },
+      "c_simd": {
+        "compute_ms": 0.237958,
+        "e2e_ms": 2.570917,
+        "rss_mib": 1.984
+      },
+      "c_scalar": {
+        "compute_ms": 0.240167,
+        "e2e_ms": 2.6235,
+        "rss_mib": 1.984
+      },
+      "python": {
+        "compute_ms": 6.331166,
+        "e2e_ms": 52.357416,
+        "rss_mib": 30.922
+      }
+    },
+    "abdata_sys": {
+      "arm64": {
+        "compute_ms": 0.444167,
+        "e2e_ms": 3.460417,
+        "rss_mib": 1.969
+      },
+      "c_simd": {
+        "compute_ms": 0.372125,
+        "e2e_ms": 3.060125,
+        "rss_mib": 1.984
+      },
+      "c_scalar": {
+        "compute_ms": 0.391625,
+        "e2e_ms": 2.885208,
+        "rss_mib": 1.984
+      },
+      "python": {
+        "compute_ms": 7.46325,
+        "e2e_ms": 55.467666,
+        "rss_mib": 31.375
+      }
+    },
+    "abdata_sweep": {
+      "arm64": {
+        "compute_ms": 2.135708,
+        "e2e_ms": 6.210917,
+        "rss_mib": 1.969
+      },
+      "c_simd": {
+        "compute_ms": 1.758833,
+        "e2e_ms": 4.853875,
+        "rss_mib": 1.984
+      },
+      "c_scalar": {
+        "compute_ms": 1.791083,
+        "e2e_ms": 4.831792,
+        "rss_mib": 1.984
+      },
+      "python": {
+        "compute_ms": 48.991667,
+        "e2e_ms": 100.206375,
+        "rss_mib": 33.766
+      }
+    },
+    "nlswork_diff": {
+      "arm64": {
+        "compute_ms": 9.228708,
+        "e2e_ms": 12.117416,
+        "rss_mib": 10.188
+      },
+      "c_simd": {
+        "compute_ms": 8.420875,
+        "e2e_ms": 11.4205,
+        "rss_mib": 10.203
+      },
+      "c_scalar": {
+        "compute_ms": 10.335958,
+        "e2e_ms": 13.1635,
+        "rss_mib": 10.203
+      },
+      "python": {
+        "compute_ms": 169.279041,
+        "e2e_ms": 216.958417,
+        "rss_mib": 55.25
+      }
+    },
+    "nlswork_sys": {
+      "arm64": {
+        "compute_ms": 15.718167,
+        "e2e_ms": 18.598333,
+        "rss_mib": 11.172
+      },
+      "c_simd": {
+        "compute_ms": 13.87075,
+        "e2e_ms": 16.835084,
+        "rss_mib": 11.188
+      },
+      "c_scalar": {
+        "compute_ms": 16.086708,
+        "e2e_ms": 18.653125,
+        "rss_mib": 11.188
+      },
+      "python": {
+        "compute_ms": 208.506917,
+        "e2e_ms": 252.231959,
+        "rss_mib": 79.203
+      }
+    },
+    "nlswork_sweep": {
+      "arm64": {
+        "compute_ms": 55.707042,
+        "e2e_ms": 59.122791,
+        "rss_mib": 11.172
+      },
+      "c_simd": {
+        "compute_ms": 45.806167,
+        "e2e_ms": 48.758791,
+        "rss_mib": 11.188
+      },
+      "c_scalar": {
+        "compute_ms": 54.221958,
+        "e2e_ms": 57.411042,
+        "rss_mib": 11.188
+      },
+      "python": {
+        "compute_ms": 1190.561834,
+        "e2e_ms": 1236.768584,
+        "rss_mib": 92.938
+      }
+    }
+  }
+}
