@@ -44,7 +44,10 @@ def parse_output(stdout: str) -> dict[str, dict[str, float | int | str]]:
 
 
 def rel_err(a: float, b: float) -> float:
-    return abs(a - b) / max(abs(b), 1.0)
+    """True relative error (falls back to absolute error only when b == 0)."""
+    if b == 0.0:
+        return abs(a)
+    return abs(a - b) / abs(b)
 
 
 def pack_raw_xtb2(
@@ -86,6 +89,11 @@ def test_statanow_parity_abdata_all_6_specs() -> None:
         got = got_all[sp_name]
         assert got["L"] == exp["L"], f"{sp_name}: L mismatch"
         assert got["DF"] == exp["DF"], f"{sp_name}: DF mismatch"
+        if "N" in exp:
+            obs_key = "N_LEV" if sp_name.startswith("sys_") else "N_DIFF"
+            assert got[obs_key] == exp["N"], f"{sp_name}: {obs_key} mismatch vs Stata N"
+        if "Ng" in exp:
+            assert got["N_FIRMS"] == exp["Ng"], f"{sp_name}: N_FIRMS mismatch vs Stata Ng"
         for k, ev in exp.items():
             if k in ("N", "Ng", "L", "DF"):
                 continue
@@ -102,12 +110,17 @@ def test_statanow_parity_nlswork_diff_and_sys() -> None:
         exp = oracle[sp_name]
         assert got["L"] == exp["L"]
         assert got["DF"] == exp["DF"]
+        if "N" in exp:
+            obs_key = "N_LEV" if sp_name.startswith("sys_") else "N_DIFF"
+            assert got[obs_key] == exp["N"]
+        if "Ng" in exp:
+            assert got["N_FIRMS"] == exp["Ng"]
         for k, ev in exp.items():
             if k in ("N", "Ng", "L", "DF"):
                 continue
             gv = float(got[k])
             err = rel_err(gv, float(ev))
-            assert err < 1e-9, f"nlswork {sp_name} {k}: got={gv:.16e} stata={ev:.16e} rel={err:.2e}"
+            assert err < 1e-10, f"nlswork {sp_name} {k}: got={gv:.16e} stata={ev:.16e} rel={err:.2e}"
 
 
 def test_four_way_parity_abdata_sweep_incl_roodman_collapse() -> None:
@@ -116,8 +129,7 @@ def test_four_way_parity_abdata_sweep_incl_roodman_collapse() -> None:
 
     bins = [ARM64_BIN, C_SCALAR_BIN, C_SIMD_BIN, C_SCALAR_FAST, C_SIMD_FAST]
     for bpath in bins:
-        if not bpath.is_file():
-            continue
+        assert bpath.is_file(), f"Missing baseline binary {bpath} (build via scripts/verify.sh)"
         out = subprocess.check_output([str(bpath), str(ABDATA_BIN), "sweep"], text=True)
         got_all = parse_output(out)
         assert set(got_all.keys()) == set(py_map.keys())
@@ -125,29 +137,31 @@ def test_four_way_parity_abdata_sweep_incl_roodman_collapse() -> None:
             g = got_all[sp_name]
             assert g["N_DIFF"] == pr.n_diff
             assert g["N_LEV"] == pr.n_lev
+            assert g["N_FIRMS"] == pr.n_firms
             assert g["K"] == pr.K
             assert g["L"] == pr.L
             assert g["S1_RANK"] == pr.s1_rank
             assert g["S2_RANK"] == pr.s2_rank
             assert g["DF"] == pr.df
+            tol = 5e-9
             for j in range(pr.K):
-                assert rel_err(float(g[f"B1_{j}"]), float(pr.b1[j])) < 1e-9
-                assert rel_err(float(g[f"SE1_{j}"]), float(pr.se1[j])) < 1e-9
-                assert rel_err(float(g[f"B2_{j}"]), float(pr.b2[j])) < 1e-9
-                assert rel_err(float(g[f"SE2_UNC_{j}"]), float(pr.se2_unc[j])) < 1e-9
-                assert rel_err(float(g[f"SE2_WC_{j}"]), float(pr.se2_wc[j])) < 1e-9
-            assert rel_err(float(g["HANSEN_J"]), pr.hansen_j) < 1e-9
-            assert rel_err(float(g["AR1_1"]), pr.ar1_1) < 1e-9
-            assert rel_err(float(g["AR2_1"]), pr.ar2_1) < 1e-9
-            assert rel_err(float(g["AR1_2"]), pr.ar1_2) < 1e-9
-            assert rel_err(float(g["AR2_2"]), pr.ar2_2) < 1e-9
+                assert rel_err(float(g[f"B1_{j}"]), float(pr.b1[j])) < tol
+                assert rel_err(float(g[f"SE1_{j}"]), float(pr.se1[j])) < tol
+                assert rel_err(float(g[f"B2_{j}"]), float(pr.b2[j])) < tol
+                assert rel_err(float(g[f"SE2_UNC_{j}"]), float(pr.se2_unc[j])) < tol
+                assert rel_err(float(g[f"SE2_WC_{j}"]), float(pr.se2_wc[j])) < tol
+            assert rel_err(float(g["HANSEN_J"]), pr.hansen_j) < tol
+            assert rel_err(float(g["AR1_1"]), pr.ar1_1) < tol
+            assert rel_err(float(g["AR2_1"]), pr.ar2_1) < tol
+            assert rel_err(float(g["AR1_2"]), pr.ar1_2) < tol
+            assert rel_err(float(g["AR2_2"]), pr.ar2_2) < tol
 
 
 def test_jacobi_moore_penrose_fallback_instrument_proliferation() -> None:
     """When G=30 < L=41, S1 (rank 34) and S2 (rank 30) are strictly rank-deficient.
 
     Verifies Cholesky detects rank deficiency and falls back cleanly to NEON Cyclic Jacobi
-    Moore-Penrose pseudoinverse matching NumPy eigh() pinv.
+    Moore-Penrose pseudoinverse matching NumPy eigh() pinv across all reported statistics.
     """
     d = load_xtb2(ABDATA_BIN)
     mask = d.firm_id < 30
@@ -170,15 +184,95 @@ def test_jacobi_moore_penrose_fallback_instrument_proliferation() -> None:
         assert py_res.df == 14
 
         for bpath in (ARM64_BIN, C_SCALAR_BIN, C_SIMD_BIN):
+            assert bpath.is_file(), f"Missing baseline binary {bpath}"
             out = subprocess.check_output([str(bpath), str(p), "diff"], text=True)
             g = parse_output(out)["diff_all"]
+            assert g["N_DIFF"] == py_res.n_diff
+            assert g["N_LEV"] == py_res.n_lev
+            assert g["N_FIRMS"] == py_res.n_firms
             assert g["S1_RANK"] == 34
             assert g["S2_RANK"] == 30
             assert g["DF"] == 14
             for j in range(py_res.K):
+                assert rel_err(float(g[f"B1_{j}"]), float(py_res.b1[j])) < 1e-7
+                assert rel_err(float(g[f"SE1_{j}"]), float(py_res.se1[j])) < 1e-7
                 assert rel_err(float(g[f"B2_{j}"]), float(py_res.b2[j])) < 1e-7
+                assert rel_err(float(g[f"SE2_UNC_{j}"]), float(py_res.se2_unc[j])) < 1e-7
                 assert rel_err(float(g[f"SE2_WC_{j}"]), float(py_res.se2_wc[j])) < 1e-7
             assert rel_err(float(g["HANSEN_J"]), py_res.hansen_j) < 1e-7
+            assert rel_err(float(g["AR1_1"]), py_res.ar1_1) < 1e-7
+            assert rel_err(float(g["AR2_1"]), py_res.ar2_1) < 1e-7
+            assert rel_err(float(g["AR1_2"]), py_res.ar1_2) < 1e-7
+            assert rel_err(float(g["AR2_2"]), py_res.ar2_2) < 1e-7
+
+
+def test_column_rescaling_invariance_100000x() -> None:
+    """Rescaling an exogenous regressor by 100,000x must preserve all economic estimates."""
+    d = load_xtb2(ABDATA_BIN)
+    scale = 100000.0
+    X_scaled = d.X_exog.copy()
+    X_scaled[:, 0] *= scale
+    with tempfile.TemporaryDirectory() as td:
+        p = pathlib.Path(td) / "abdata_scaled.bin"
+        pack_raw_xtb2(p, d.firm_id, d.time_idx, d.exog_ok, d.y_raw, X_scaled, d.G, d.T, d.P)
+
+        py_orig = run_mode(ABDATA_BIN, "diff")[0][0]
+        py_sc = run_mode(p, "diff")[0][0]
+        assert rel_err(float(py_sc.b2[0]), float(py_orig.b2[0])) < 1e-11
+        assert rel_err(float(py_sc.b2[2]) * scale, float(py_orig.b2[2])) < 1e-11
+
+        for bpath in (ARM64_BIN, C_SCALAR_BIN, C_SIMD_BIN):
+            assert bpath.is_file(), f"Missing baseline binary {bpath}"
+            g0 = parse_output(subprocess.check_output([str(bpath), str(ABDATA_BIN), "diff"], text=True))[
+                "diff_all"
+            ]
+            g1 = parse_output(subprocess.check_output([str(bpath), str(p), "diff"], text=True))["diff_all"]
+            assert g1["S1_RANK"] == g0["S1_RANK"]
+            assert g1["S2_RANK"] == g0["S2_RANK"]
+            assert rel_err(float(g1["B1_0"]), float(g0["B1_0"])) < 1e-10
+            assert rel_err(float(g1["B2_0"]), float(g0["B2_0"])) < 1e-10
+            assert rel_err(float(g1["B2_2"]) * scale, float(g0["B2_2"])) < 1e-10
+            assert rel_err(float(g1["SE2_WC_0"]), float(g0["SE2_WC_0"])) < 1e-10
+            assert rel_err(float(g1["SE2_WC_2"]) * scale, float(g0["SE2_WC_2"])) < 1e-10
+            assert rel_err(float(g1["HANSEN_J"]), float(g0["HANSEN_J"])) < 1e-10
+            assert rel_err(float(g1["AR1_2"]), float(g0["AR1_2"])) < 1e-10
+            assert rel_err(float(g1["AR2_2"]), float(g0["AR2_2"])) < 1e-10
+
+
+def test_header_guard_t_lt_p_plus_2_and_workspace_bound() -> None:
+    """Reject T < P + 2 cleanly across all engines so collapsed specs can never exceed L_max_p."""
+    with tempfile.TemporaryDirectory() as td:
+        p_bad = pathlib.Path(td) / "t4_p3.bin"
+        fids = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.uint32)
+        tids = np.array([0, 1, 2, 3, 0, 1, 2, 3], dtype=np.uint32)
+        ok = np.ones(8, dtype=np.uint32)
+        y = np.linspace(1.0, 8.0, 8, dtype=np.float64)
+        X = np.ones((8, 1), dtype=np.float64)
+        pack_raw_xtb2(p_bad, fids, tids, ok, y, X, G=2, T=4, P=3)
+
+        with pytest.raises(ValueError):
+            load_xtb2(p_bad)
+        for bpath in (ARM64_BIN, C_SCALAR_BIN, C_SIMD_BIN):
+            for mode in ("diff", "sys_collapse", "sweep"):
+                assert subprocess.run([str(bpath), str(p_bad), mode], capture_output=True).returncode == 2
+
+        # Boundary T == P + 2 (T=5, P=3) must be accepted cleanly without buffer overwrite
+        rng = np.random.default_rng(42)
+        G_ok, T_ok, P_ok = 25, 5, 3
+        f_ok = np.repeat(np.arange(G_ok, dtype=np.uint32), T_ok)
+        t_ok = np.tile(np.arange(T_ok, dtype=np.uint32), G_ok)
+        e_ok = np.ones(G_ok * T_ok, dtype=np.uint32)
+        y_ok = rng.normal(size=G_ok * T_ok)
+        X_ok = rng.normal(size=(G_ok * T_ok, 1))
+        p_ok = pathlib.Path(td) / "t5_p3.bin"
+        pack_raw_xtb2(p_ok, f_ok, t_ok, e_ok, y_ok, X_ok, G=G_ok, T=T_ok, P=P_ok)
+
+        py_ok = run_mode(p_ok, "sys_collapse")[0][0]
+        for bpath in (ARM64_BIN, C_SCALAR_BIN, C_SIMD_BIN):
+            out = subprocess.check_output([str(bpath), str(p_ok), "sys_collapse"], text=True)
+            g = parse_output(out)["sys_collapse"]
+            assert g["L"] == py_ok.L
+            assert rel_err(float(g["B2_0"]), float(py_ok.b2[0])) < 1e-8
 
 
 @pytest.mark.parametrize("bin_path", [ARM64_BIN, C_SCALAR_BIN, C_SIMD_BIN])

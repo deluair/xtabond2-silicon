@@ -67,7 +67,7 @@ def load_xtb2(path: pathlib.Path) -> PanelData:
     magic, G, T, P, K_exog, N_obs, flags, reserved = struct.unpack_from("<8Q", raw, 0)
     if magic != MAGIC_U64 or reserved != 0:
         raise ValueError("Invalid XTB20001 magic or reserved header field")
-    if G < 2 or T < 4 or P < 1 or P > 4 or K_exog < 1 or K_exog > 64 or N_obs < 2:
+    if G < 2 or T < 4 or P < 1 or P > 4 or T < P + 2 or K_exog < 1 or K_exog > 64 or N_obs < 2:
         raise ValueError("Invalid XTB20001 header dimensions")
 
     pad_u32 = 1 if (3 * N_obs) % 2 == 1 else 0
@@ -95,16 +95,24 @@ def load_xtb2(path: pathlib.Path) -> PanelData:
 
 
 def sym_pinv(A: np.ndarray, rcond: float = 1e-12) -> tuple[np.ndarray, int]:
-    """Symmetric eigendecomposition Moore-Penrose pseudoinverse with exact numerical rank."""
+    """Scale-invariant equilibrated symmetric Moore-Penrose pseudoinverse with numerical rank."""
     S = 0.5 * (A + A.T)
-    w, V = np.linalg.eigh(S)
+    if not np.all(np.isfinite(S)):
+        raise ValueError("Non-finite matrix in sym_pinv")
+    abs_d = np.abs(np.diag(S))
+    s = np.where(abs_d > 0.0, 1.0 / np.sqrt(np.where(abs_d > 0.0, abs_d, 1.0)), 0.0)
+    if not np.any(s > 0.0):
+        return np.zeros_like(S), 0
+    S_eq = (S * s[:, None]) * s[None, :]
+    w, V = np.linalg.eigh(S_eq)
     max_abs = float(np.max(np.abs(w))) if w.size > 0 else 0.0
     if max_abs == 0.0:
         return np.zeros_like(S), 0
     thresh = rcond * max_abs
     inv_w = np.where(w > thresh, 1.0 / np.where(w > thresh, w, 1.0), 0.0)
     rank = int(np.sum(w > thresh))
-    return (V * inv_w) @ V.T, rank
+    G_eq = (V * inv_w) @ V.T
+    return (G_eq * s[:, None]) * s[None, :], rank
 
 
 def unpack_grids(data: PanelData) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -317,9 +325,14 @@ def estimate_spec(
     ar1_2 = ar_stat(e2_list, A2_proj, V_W, 1)
     ar2_2 = ar_stat(e2_list, A2_proj, V_W, 2)
 
-    se1 = np.sqrt(np.maximum(np.diag(V1), 0.0))
-    se2_unc = np.sqrt(np.maximum(np.diag(V2), 0.0))
-    se2_wc = np.sqrt(np.maximum(np.diag(V_W), 0.0))
+    def safe_se(V: np.ndarray) -> np.ndarray:
+        d = np.diag(V)
+        valid = np.isfinite(d) & (d > 0.0)
+        return np.where(valid, np.sqrt(np.where(valid, d, 1.0)), np.nan)
+
+    se1 = safe_se(V1)
+    se2_unc = safe_se(V2)
+    se2_wc = safe_se(V_W)
     df = max(0, s2_rank - K)
 
     return GmmResult(

@@ -108,6 +108,7 @@ CTX_WX2 = 520
 CTX_RESULTS = 528
 CTX_B1PAD = 536
 CTX_B2PAD = 544
+CTX_JSCALE = 552
 CTX_HEADER_BYTES = 560  # 16-byte aligned
 
 # SpecOut field byte offsets
@@ -727,16 +728,18 @@ def emit_neon_primitives(asm: Arm64Asm) -> None:
 
 
 def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
-    """Emit _sym_pinv(x0=A_in, x1=A_pinv, x2=n, x3=stride) -> x0=rank.
+    """Emit _sym_pinv(x0=A_in, x1=A_pinv, x2=n, x3=stride) -> x0=rank (or -1 on failure).
 
-    Uses scratch buffers CTX_JWORK, CTX_JVT, CTX_JEIG from [x19].
-    Fast-path NEON Cholesky SPD inverse (L L', M = L^{-1}, A^{-1} = M' M) with
-    automatic fallback to NEON Cyclic Jacobi Moore-Penrose pseudoinverse when any
-    pivot <= 1e-13 * max_diag or non-finite.
+    Uses scratch buffers CTX_JWORK, CTX_JVT, CTX_JEIG, CTX_JSCALE from [x19].
+    Scale-invariant diagonal equilibration A_eq = D A D with fast-path NEON Cholesky
+    SPD inverse verified by pivot guard (diag > 1e-12) and condition bound
+    (tr(A_eq^{-1}) * n < 1e12), falling back to NEON Cyclic Jacobi Moore-Penrose
+    pseudoinverse (rcond = 1e-12) with explicit convergence verification.
+    Returns numerical rank >= 0, or -1 on non-finite input or Jacobi non-convergence.
     Preserves x19-x28, d8-d15, FP, LR.
     """
-    asm.add_f64_const("_sp_1em13", 1e-13)
     asm.add_f64_const("_sp_1em12", 1e-12)
+    asm.add_f64_const("_sp_1e12", 1e12)
     asm.add_f64_const("_sp_1em15", 1e-15)
     asm.add_f64_const("_sp_1em16", 1e-16)
     asm.add_f64_const("_sp_2p0", 2.0)
@@ -762,26 +765,49 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(25, 19, CTX_JWORK)  # x25 = A_work
     asm.ldr(26, 19, CTX_JVT)  # x26 = V_T
 
-    # Compute scale = max_i |A_in[i, i]| in d8
-    asm.eor_v16b(8, 8, 8)
-    asm.movz(9, 0)
+    # Compute equilibration vector s[i] = 1/sqrt(|A_in[i,i]|) (0 if A_in[i,i]==0) in CTX_JSCALE
+    asm.ldr(13, 19, CTX_JSCALE)
+    asm.ldr_d_lit(8, "_p17_1")
+    asm.eor_v16b(10, 10, 10)  # d10 = 0.0
+    asm.movz(14, 1)  # x14 = all_pos_diag
+    asm.movz(15, 0)  # x15 = any_nonzero
+    asm.movz(9, 0)  # i
     asm.label("_sp_scale_lp")
     asm.cmp(9, 22)
     asm.b_cond("hs", "_sp_scale_done")
     asm.mul(10, 9, 24)
     asm.add(10, 20, 10)
     asm.ldr_d_reg_lsl3(0, 10, 9)
-    asm.fabs_d(0, 0)
-    asm.fcmp_d(0, 8)
-    asm.b_cond("le", "_sp_scale_nx")
-    asm.fmov_d(8, 0)
-    asm.label("_sp_scale_nx")
+    asm.fmov_x_d(11, 0)
+    asm.ubfx(11, 11, 52, 11)
+    asm.cmp_imm(11, 0x7FF)
+    asm.b_cond("eq", "_sp_fail")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_sp_sc_pos")
+    asm.b_cond("eq", "_sp_sc_zero")
+    # Negative diagonal: s[i] = 1/sqrt(-d), force Jacobi path
+    asm.fneg_d(0, 0)
+    asm.fsqrt_d(0, 0)
+    asm.fdiv_d(0, 8, 0)
+    asm.str_d_reg_lsl3(0, 13, 9)
+    asm.movz(14, 0)
+    asm.movz(15, 1)
+    asm.b("_sp_sc_nx")
+    asm.label("_sp_sc_zero")
+    asm.str_d_reg_lsl3(10, 13, 9)
+    asm.movz(14, 0)
+    asm.b("_sp_sc_nx")
+    asm.label("_sp_sc_pos")
+    asm.fsqrt_d(0, 0)
+    asm.fdiv_d(0, 8, 0)
+    asm.str_d_reg_lsl3(0, 13, 9)
+    asm.movz(15, 1)
+    asm.label("_sp_sc_nx")
     asm.add_imm(9, 9, 1)
     asm.b("_sp_scale_lp")
 
     asm.label("_sp_scale_done")
-    asm.fcmp_d_zero(8)
-    asm.b_cond("ne", "_sp_try_chol")
+    asm.cbnz(15, "_sp_check_chol")
     # Zero matrix -> rank 0
     asm.mov(0, 21)
     asm.mul(1, 22, 24)
@@ -789,10 +815,11 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.movz(0, 0)
     asm.b("_sp_epilogue")
 
-    # ---- Fast-path Cholesky L L' in A_work (x25) ----
-    asm.label("_sp_try_chol")
-    asm.ldr_d_lit(9, "_sp_1em13")
-    asm.fmul_d(9, 9, 8)  # d9 = chol_tol = 1e-13 * scale
+    asm.label("_sp_check_chol")
+    asm.cbz(14, "_sp_jacobi_fallback")
+
+    # ---- Fast-path Cholesky L L' on equilibrated unit-diagonal matrix A_eq = D A D ----
+    asm.ldr_d_lit(9, "_sp_1em12")  # d9 = chol_tol = 1e-12
     asm.movz(27, 0)  # x27 = i
 
     asm.label("_sp_chol_i")
@@ -804,17 +831,16 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.mov(1, 24)
     asm.bl("_neon_zero")
 
-    asm.movz(15, 0)  # x15 = j (saved on stack or keep j in callee-saved? Wait: _neon_dot clobbers x0-x17!)
-    # Use SP-relative or swap: let's save x27, x28? Better: use a small local loop using x14/x15?
-    # NO! _neon_dot ONLY touches x0, x1, x2! Let's verify _neon_dot registers:
-    # _neon_dot touches ONLY x0, x1, x2 and v0-v5! It does NOT touch x3..x17!
-    # Still, to be 100% disciplined and clean, let's check _neon_dot uses x0,x1,x2 only.
+    asm.ldr(13, 19, CTX_JSCALE)
+    asm.ldr_d_reg_lsl3(8, 13, 27)  # d8 = s[i]
+    # _neon_dot clobbers only x0-x2 and v0-v7/v16-v19, preserving x13-x15, x27-x28, d8-d9.
+    asm.movz(15, 0)  # x15 = j
     asm.label("_sp_chol_j")
     asm.cmp(15, 27)
     asm.b_cond("hs", "_sp_chol_diag")
     asm.mul(10, 15, 24)
     asm.add(14, 25, 10)  # x14 = lj = &A_work[j, 0]
-    # dot = _neon_dot(li, lj, (j + 1) & ~1); since li[j]==0, extra lane if j odd is 0!
+    # dot = _neon_dot(li, lj, (j + 1) & ~1); since li[j]==0, extra lane if j odd is 0
     asm.mov(0, 28)
     asm.mov(1, 14)
     asm.add_imm(2, 15, 1)
@@ -823,7 +849,7 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.sub_imm(3, 3, 1)  # ~1 = -2
     asm.and_reg(2, 2, 3)
     asm.bl("_neon_dot")  # d0 = dot
-    # sym_val = 0.5 * (A_in[i, j] + A_in[j, i])
+    # sym_val = 0.5 * (A_in[i, j] + A_in[j, i]) * s[i] * s[j]
     asm.mul(10, 27, 24)
     asm.add(10, 20, 10)
     asm.ldr_d_reg_lsl3(1, 10, 15)
@@ -833,6 +859,13 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.fadd_d(1, 1, 2)
     asm.ldr_d_lit(3, "_p17_0p5")
     asm.fmul_d(1, 1, 3)
+    asm.fmov_x_d(11, 1)
+    asm.ubfx(11, 11, 52, 11)
+    asm.cmp_imm(11, 0x7FF)
+    asm.b_cond("eq", "_sp_fail")
+    asm.ldr_d_reg_lsl3(2, 13, 15)  # s[j]
+    asm.fmul_d(1, 1, 8)
+    asm.fmul_d(1, 1, 2)
     asm.fsub_d(1, 1, 0)
     asm.ldr_d_reg_lsl3(2, 14, 15)  # lj[j]
     asm.fdiv_d(1, 1, 2)
@@ -849,11 +882,9 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.sub_imm(3, 3, 1)
     asm.and_reg(2, 2, 3)
     asm.bl("_neon_dot")  # d0 = sum_{k<i} li[k]^2
-    asm.mul(10, 27, 24)
-    asm.add(10, 20, 10)
-    asm.ldr_d_reg_lsl3(1, 10, 27)  # A_in[i, i]
-    asm.fsub_d(1, 1, 0)  # d1 = diag
-    # Check finite and diag > chol_tol (d9)
+    asm.ldr_d_lit(1, "_p17_1")
+    asm.fsub_d(1, 1, 0)  # d1 = 1.0 - ddot
+    # Check finite and diag > chol_tol (d9 = 1e-12)
     asm.fmov_x_d(11, 1)
     asm.ubfx(11, 11, 52, 11)
     asm.cmp_imm(11, 0x7FF)
@@ -865,7 +896,7 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.add_imm(27, 27, 1)
     asm.b("_sp_chol_i")
 
-    # ---- Cholesky succeeded! Compute M = L^{-1} in V_T (x26) then A^{-1} = M' M ----
+    # ---- Cholesky succeeded: compute M = L^{-1} in V_T (x26) then A_eq^{-1} = M' M ----
     asm.label("_sp_chol_inv")
     asm.mov(0, 26)
     asm.mul(1, 22, 24)
@@ -896,7 +927,7 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.neg(3, 3)
     asm.sub_imm(3, 3, 1)
     asm.and_reg(2, 2, 3)  # (k + 2) & ~1
-    asm.bl("_neon_axpy")  # only touches x0-x2, v0-v4!
+    asm.bl("_neon_axpy")  # clobbers only x0-x2, v0-v7, v16-v17
     asm.add_imm(15, 15, 1)
     asm.b("_sp_minv_k")
 
@@ -915,12 +946,61 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.mov(3, 22)  # L = n
     asm.mov(4, 23)  # L_pad = stride
     asm.bl("_neon_syrk_2x4")
+
+    # Unified rank guard: tr(A_eq^{-1}) * n < 1e12 => lambda_min(A_eq) > 1e-12 * lambda_max(A_eq)
+    asm.eor_v16b(0, 0, 0)  # tr_inv = 0.0
+    asm.movz(9, 0)
+    asm.label("_sp_tr_lp")
+    asm.cmp(9, 22)
+    asm.b_cond("hs", "_sp_tr_chk")
+    asm.mul(10, 9, 24)
+    asm.add(10, 21, 10)
+    asm.ldr_d_reg_lsl3(1, 10, 9)
+    asm.fadd_d(0, 0, 1)
+    asm.add_imm(9, 9, 1)
+    asm.b("_sp_tr_lp")
+
+    asm.label("_sp_tr_chk")
+    asm.fmov_x_d(11, 0)
+    asm.ubfx(11, 11, 52, 11)
+    asm.cmp_imm(11, 0x7FF)
+    asm.b_cond("eq", "_sp_jacobi_fallback")
+    asm.ucvtf_d_x(1, 22)
+    asm.fmul_d(0, 0, 1)
+    asm.ldr_d_lit(2, "_sp_1e12")
+    asm.fcmp_d(0, 2)
+    asm.b_cond("hs", "_sp_jacobi_fallback")
+
+    # Unscale A_pinv = D A_eq^{-1} D
+    asm.ldr(13, 19, CTX_JSCALE)
+    asm.movz(9, 0)
+    asm.label("_sp_cus_i")
+    asm.cmp(9, 22)
+    asm.b_cond("hs", "_sp_chol_ret")
+    asm.ldr_d_reg_lsl3(8, 13, 9)  # s[i]
+    asm.mul(10, 9, 24)
+    asm.add(10, 21, 10)
+    asm.movz(11, 0)
+    asm.label("_sp_cus_j")
+    asm.cmp(11, 22)
+    asm.b_cond("hs", "_sp_cus_in")
+    asm.ldr_d_reg_lsl3(0, 10, 11)
+    asm.ldr_d_reg_lsl3(1, 13, 11)
+    asm.fmul_d(1, 8, 1)
+    asm.fmul_d(0, 0, 1)
+    asm.str_d_reg_lsl3(0, 10, 11)
+    asm.add_imm(11, 11, 1)
+    asm.b("_sp_cus_j")
+    asm.label("_sp_cus_in")
+    asm.add_imm(9, 9, 1)
+    asm.b("_sp_cus_i")
+
+    asm.label("_sp_chol_ret")
     asm.mov(0, 22)  # return rank = n
     asm.b("_sp_epilogue")
 
-    # ---- Fallback: NEON Cyclic Jacobi Symmetric Eigendecomposition Moore-Penrose pinv ----
+    # ---- Fallback: NEON Cyclic Jacobi Symmetric Eigendecomposition on A_eq = D A D ----
     asm.label("_sp_jacobi_fallback")
-    # Symmetrize A_in -> A_work (x25), set V_T (x26) = I
     asm.mov(0, 25)
     asm.mul(1, 22, 24)
     asm.bl("_neon_zero")
@@ -928,12 +1008,15 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.mul(1, 22, 24)
     asm.bl("_neon_zero")
 
+    asm.ldr(16, 19, CTX_JSCALE)
     asm.ldr_d_lit(15, "_p17_1")
     asm.ldr_d_lit(14, "_p17_0p5")
+    asm.eor_v16b(8, 8, 8)  # d8 = scale_eq = max_i |A_work[i, i]|
     asm.movz(9, 0)  # i
     asm.label("_sp_jinit_i")
     asm.cmp(9, 22)
     asm.b_cond("hs", "_sp_jinit_done")
+    asm.ldr_d_reg_lsl3(13, 16, 9)  # d13 = s[i]
     asm.mul(10, 9, 24)
     asm.add(11, 25, 10)  # A_work[i]
     asm.add(12, 26, 10)  # V_T[i]
@@ -949,22 +1032,35 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(1, 15, 9)
     asm.fadd_d(0, 0, 1)
     asm.fmul_d(0, 0, 14)
+    asm.fmov_x_d(15, 0)
+    asm.ubfx(15, 15, 52, 11)
+    asm.cmp_imm(15, 0x7FF)
+    asm.b_cond("eq", "_sp_fail")
+    asm.ldr_d_reg_lsl3(1, 16, 14)  # s[j]
+    asm.fmul_d(0, 0, 13)
+    asm.fmul_d(0, 0, 1)
     asm.str_d_reg_lsl3(0, 11, 14)
     asm.add_imm(14, 14, 1)
     asm.b("_sp_jinit_j")
     asm.label("_sp_jinit_in")
+    asm.ldr_d_reg_lsl3(0, 11, 9)
+    asm.fabs_d(0, 0)
+    asm.fcmp_d(0, 8)
+    asm.b_cond("le", "_sp_jinit_nx")
+    asm.fmov_d(8, 0)
+    asm.label("_sp_jinit_nx")
     asm.add_imm(9, 9, 1)
     asm.b("_sp_jinit_i")
 
     asm.label("_sp_jinit_done")
     asm.ldr_d_lit(9, "_sp_1em15")
-    asm.fmul_d(9, 9, 8)  # d9 = stop_tol = 1e-15 * scale
+    asm.fmul_d(9, 9, 8)  # d9 = stop_tol = 1e-15 * scale_eq
     asm.ldr_d_lit(10, "_sp_1em16")
-    asm.fmul_d(10, 10, 8)  # d10 = skip_tol = 1e-16 * scale
+    asm.fmul_d(10, 10, 8)  # d10 = skip_tol = 1e-16 * scale_eq
 
-    asm.movz(15, 60)  # x15 = sweep counter (60 down to 0)
+    asm.movz(15, 60)  # x15 = remaining sweeps; reaching 0 without convergence fails cleanly
     asm.label("_sp_jsweep")
-    asm.cbz(15, "_sp_jdone")
+    asm.cbz(15, "_sp_fail")
     asm.eor_v16b(11, 11, 11)  # d11 = max_off = 0.0
     asm.movz(27, 0)  # p
     asm.label("_sp_jp")
@@ -1118,7 +1214,7 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.b("_sp_jinv_lp")
 
     asm.label("_sp_jrecon")
-    # Save rank in [SP-16] or x27? Let's keep rank in x15 (Wait: _neon_zero/axpy only touch x0-x2!)
+    # x15 holds rank across _neon_zero and _neon_axpy (which clobber only x0-x2).
     asm.mov(0, 21)
     asm.mul(1, 22, 24)
     asm.bl("_neon_zero")
@@ -1148,20 +1244,32 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
     asm.add_imm(27, 27, 1)
     asm.b("_sp_jr_j")
 
-    # Zero padding columns n..stride-1 of A_pinv
+    # Unscale A_pinv = D A_eq^+ D and zero padding columns n..stride-1 (preserving x15 = rank)
     asm.label("_sp_jr_padzero")
-    asm.eor_v16b(0, 0, 0)
+    asm.ldr(13, 19, CTX_JSCALE)
+    asm.eor_v16b(2, 2, 2)
     asm.movz(9, 0)
     asm.label("_sp_jpz_r")
     asm.cmp(9, 22)
     asm.b_cond("hs", "_sp_jret")
+    asm.ldr_d_reg_lsl3(8, 13, 9)  # s[r]
     asm.mul(10, 9, 24)
     asm.add(10, 21, 10)
-    asm.mov(11, 22)
+    asm.movz(11, 0)
+    asm.label("_sp_jus_c")
+    asm.cmp(11, 22)
+    asm.b_cond("hs", "_sp_jpz_c")
+    asm.ldr_d_reg_lsl3(0, 10, 11)
+    asm.ldr_d_reg_lsl3(1, 13, 11)
+    asm.fmul_d(1, 8, 1)
+    asm.fmul_d(0, 0, 1)
+    asm.str_d_reg_lsl3(0, 10, 11)
+    asm.add_imm(11, 11, 1)
+    asm.b("_sp_jus_c")
     asm.label("_sp_jpz_c")
     asm.cmp(11, 23)
     asm.b_cond("hs", "_sp_jpz_rn")
-    asm.str_d_reg_lsl3(0, 10, 11)
+    asm.str_d_reg_lsl3(2, 10, 11)
     asm.add_imm(11, 11, 1)
     asm.b("_sp_jpz_c")
     asm.label("_sp_jpz_rn")
@@ -1170,6 +1278,10 @@ def emit_sym_pinv_subroutine(asm: Arm64Asm) -> None:
 
     asm.label("_sp_jret")
     asm.mov(0, 15)  # return rank
+    asm.b("_sp_epilogue")
+
+    asm.label("_sp_fail")
+    asm.movn(0, 0)  # return -1 (non-finite or Jacobi non-convergence)
 
     asm.label("_sp_epilogue")
     asm.ldp_d(8, 9, SP, 0)
@@ -1612,6 +1724,14 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.add_imm(23, 21, 3)
     asm.and_reg(23, 23, 15)  # x23 = L_pad
 
+    # Defensive workspace bounds check: K_pad <= K_max_p and L_pad <= L_max_p
+    asm.ldr(9, 19, CTX_KMAXP)
+    asm.cmp(22, 9)
+    asm.b_cond("hi", "_rs_err2")
+    asm.ldr(9, 19, CTX_LMAXP)
+    asm.cmp(23, 9)
+    asm.b_cond("hi", "_rs_err2")
+
     asm.str(20, 19, CTX_K)
     asm.str(21, 19, CTX_L)
     asm.str(22, 19, CTX_KPAD)
@@ -1820,6 +1940,8 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.mov(2, 21)
     asm.mov(3, 23)
     asm.bl("_sym_pinv")
+    asm.cmp_imm(0, 0)
+    asm.b_cond("lt", "_rs_err5")
     asm.str(0, 19, CTX_S1_RANK)
     asm.cmp(0, 20)
     asm.b_cond("lo", "_rs_err4")
@@ -1896,6 +2018,8 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
         asm.mov(2, 20)
         asm.mov(3, 22)
         asm.bl("_sym_pinv")
+        asm.cmp_imm(0, 0)
+        asm.b_cond("lt", "_rs_err5")
         asm.cmp(0, 20)
         asm.b_cond("lo", "_rs_err4")
 
@@ -2200,7 +2324,8 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(0, 14, 27)
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_rs_v1_sqrt")
-    asm.eor_v16b(0, 0, 0)
+    asm.mov_imm64(9, 0x7FF8000000000000)
+    asm.fmov_d_x(0, 9)
     asm.b("_rs_v1_st")
     asm.label("_rs_v1_sqrt")
     asm.fsqrt_d(0, 0)
@@ -2297,6 +2422,8 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.mov(2, 21)
     asm.mov(3, 23)
     asm.bl("_sym_pinv")
+    asm.cmp_imm(0, 0)
+    asm.b_cond("lt", "_rs_err5")
     asm.str(0, 19, CTX_S2_RANK)
     asm.cmp(0, 20)
     asm.b_cond("lo", "_rs_err4")
@@ -2316,7 +2443,8 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(0, 9, 27)
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_rs_se2u_sq")
-    asm.eor_v16b(0, 0, 0)
+    asm.mov_imm64(10, 0x7FF8000000000000)
+    asm.fmov_d_x(0, 10)
     asm.b("_rs_se2u_st")
     asm.label("_rs_se2u_sq")
     asm.fsqrt_d(0, 0)
@@ -2627,7 +2755,8 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(0, 17, 27)
     asm.fcmp_d_zero(0)
     asm.b_cond("gt", "_rs_vw_sq")
-    asm.eor_v16b(0, 0, 0)
+    asm.mov_imm64(9, 0x7FF8000000000000)
+    asm.fmov_d_x(0, 9)
     asm.b("_rs_vw_st")
     asm.label("_rs_vw_sq")
     asm.fsqrt_d(0, 0)
@@ -2665,6 +2794,9 @@ def emit_run_spec_subroutine(asm: Arm64Asm) -> None:
     asm.movz(0, 0)
     asm.b("_rs_epilogue")
 
+    asm.label("_rs_err2")
+    asm.movz(0, 2)
+    asm.b("_rs_epilogue")
     asm.label("_rs_err4")
     asm.movz(0, 4)
     asm.b("_rs_epilogue")
@@ -2926,6 +3058,11 @@ def build_xtabond2_arm64() -> dict:
     asm.cmp_imm(12, 4)
     asm.b_cond("hi", "_exit_2")
 
+    # Enforce T >= P + 2 (required for at least one differenced period and workspace upper bound)
+    asm.add_imm(9, 12, 2)
+    asm.cmp(11, 9)
+    asm.b_cond("lo", "_exit_2")
+
     asm.cmp_imm(13, 1)
     asm.b_cond("lo", "_exit_2")
     asm.cmp_imm(13, 64)
@@ -3005,6 +3142,8 @@ def build_xtabond2_arm64() -> dict:
     asm.b("_lmax_lp")
     asm.label("_lmax_dn")
     asm.sub_imm(1, 11, 2)  # T - 2
+    asm.cmp(0, 1)
+    asm.csel(0, 1, 0, "lo")  # max(uncollapsed_diff_gmm, T - 2)
     asm.add(0, 0, 1)
     asm.add(0, 0, 13)
     asm.add_imm(0, 0, 1)  # L_max
@@ -3067,9 +3206,9 @@ def build_xtabond2_arm64() -> dict:
     asm.lsl_imm(0, 0, 3)
     for _ in range(6):
         emit_add_aligned(8, 0, 9)
-    # 7 * L_max_p * 8 (J_eig, Zy, Ze2, w_vec, u_tmp, Ze_we1, Ze_we2)
+    # 8 * L_max_p * 8 (J_eig, J_scale, Zy, Ze2, w_vec, u_tmp, Ze_we1, Ze_we2)
     asm.lsl_imm(0, 26, 3)
-    for _ in range(7):
+    for _ in range(8):
         emit_add_aligned(8, 0, 9)
     # 3 * L_max_p * K_max_p * 8 (ZX, WZX, D_inner) + 3 * K_max_p * L_max_p * 8 (A1_proj, A2_proj, A1_S2)
     asm.mul(0, 26, 27)
@@ -3147,7 +3286,7 @@ def build_xtabond2_arm64() -> dict:
     for c_off in (CTX_S1, CTX_W1, CTX_S2, CTX_W2, CTX_JWORK, CTX_JVT):
         emit_carve(c_off, 0)
     asm.lsl_imm(0, 26, 3)
-    for c_off in (CTX_JEIG, CTX_ZY, CTX_ZE2, CTX_WVEC, CTX_UTMP, CTX_ZEWE1, CTX_ZEWE2):
+    for c_off in (CTX_JEIG, CTX_JSCALE, CTX_ZY, CTX_ZE2, CTX_WVEC, CTX_UTMP, CTX_ZEWE1, CTX_ZEWE2):
         emit_carve(c_off, 0)
     asm.mul(0, 26, 27)
     asm.lsl_imm(0, 0, 3)

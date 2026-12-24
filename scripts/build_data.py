@@ -29,10 +29,12 @@ Binary payload format (`XTB20001`, little-endian):
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import pathlib
 import struct
+import sys
 import urllib.request
 
 import numpy as np
@@ -45,8 +47,16 @@ RAW_DIR = DATA_DIR / "raw"
 MAGIC_U64 = 0x3130303032425458  # "XTB20001" little-endian
 
 SOURCES = {
-    "abdata.dta": "https://www.stata-press.com/data/r18/abdata.dta",
-    "nlswork.dta": "https://www.stata-press.com/data/r18/nlswork.dta",
+    "abdata.dta": {
+        "url": "https://www.stata-press.com/data/r18/abdata.dta",
+        "size_bytes": 108002,
+        "sha256": "9c8e04dac33d01a36ce14a7071637ef88b0d900880a798993a2464f48b96fe53",
+    },
+    "nlswork.dta": {
+        "url": "https://www.stata-press.com/data/r18/nlswork.dta",
+        "size_bytes": 958325,
+        "sha256": "fa0c8a88dcc3283688b3cbb1197752bf3dc280087b89da36c755bcf98690b98b",
+    },
 }
 
 
@@ -54,12 +64,23 @@ def sha256_file(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def ensure_downloaded(name: str, url: str) -> pathlib.Path:
+def ensure_downloaded(name: str) -> pathlib.Path:
+    spec = SOURCES[name]
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     dst = RAW_DIR / name
     if not dst.is_file():
-        print(f"Downloading {url} -> {dst} ...")
-        urllib.request.urlretrieve(url, dst)
+        print(f"Downloading {spec['url']} -> {dst} ...")
+        urllib.request.urlretrieve(spec["url"], dst)
+    actual_size = dst.stat().st_size
+    if actual_size != spec["size_bytes"]:
+        raise RuntimeError(
+            f"Raw source size mismatch for {dst}: {actual_size} != {spec['size_bytes']}"
+        )
+    actual_sha = sha256_file(dst)
+    if actual_sha != spec["sha256"]:
+        raise RuntimeError(
+            f"Raw source SHA-256 mismatch for {dst}: {actual_sha} != {spec['sha256']}"
+        )
     return dst
 
 
@@ -98,7 +119,7 @@ def pack_xtb2_binary(
 
 
 def build_abdata() -> dict:
-    dta_path = ensure_downloaded("abdata.dta", SOURCES["abdata.dta"])
+    dta_path = ensure_downloaded("abdata.dta")
     df = pd.read_stata(dta_path)
     df = df.sort_values(["id", "year"]).reset_index(drop=True)
 
@@ -190,7 +211,7 @@ def build_abdata() -> dict:
     return {
         "csv": {
             "file": "data/abdata.csv",
-            "source_url": SOURCES["abdata.dta"],
+            "source_url": SOURCES["abdata.dta"]["url"],
             "citation": "Arellano & Bond (1991, REStud); Blundell & Bond (1998, JoE); Windmeijer (2005, JoE)",
             "rows": int(N_obs),
             "firms": int(G),
@@ -201,7 +222,7 @@ def build_abdata() -> dict:
         },
         "bin": {
             "file": "data/abdata.bin",
-            "source_url": SOURCES["abdata.dta"],
+            "source_url": SOURCES["abdata.dta"]["url"],
             "format": "XTB20001",
             "G": int(G),
             "T": int(T),
@@ -216,7 +237,7 @@ def build_abdata() -> dict:
 
 
 def build_nlswork() -> dict:
-    dta_path = ensure_downloaded("nlswork.dta", SOURCES["nlswork.dta"])
+    dta_path = ensure_downloaded("nlswork.dta")
     df = pd.read_stata(dta_path)
     sub = df[["idcode", "year", "ln_wage", "age", "ttl_exp", "tenure"]].dropna().copy()
     sub = sub.sort_values(["idcode", "year"]).reset_index(drop=True)
@@ -248,7 +269,7 @@ def build_nlswork() -> dict:
     return {
         "bin": {
             "file": "data/nlswork.bin",
-            "source_url": SOURCES["nlswork.dta"],
+            "source_url": SOURCES["nlswork.dta"]["url"],
             "citation": (
                 "National Longitudinal Survey of Young Women (NLSW 1968-1988, Stata Press public dataset)"
             ),
@@ -266,19 +287,64 @@ def build_nlswork() -> dict:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Build derived XTB20001 fixtures and verify against pinned data/manifest.json."
+    )
+    parser.add_argument(
+        "--update-manifest",
+        action="store_true",
+        help="Explicitly rewrite data/manifest.json instead of verifying against pinned hashes.",
+    )
+    args = parser.parse_args()
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     ab = build_abdata()
     nl = build_nlswork()
 
-    manifest = {
-        "schema_version": 1,
-        "format": "XTB20001",
-        "files": [ab["csv"], ab["bin"], nl["bin"]],
-    }
+    built_files = [ab["csv"], ab["bin"], nl["bin"]]
     manifest_path = DATA_DIR / "manifest.json"
-    manifest_path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
-    for entry in manifest["files"]:
-        print(f"Built {entry['file']} ({entry['size_bytes']} B, sha256={entry['sha256'][:16]}...)")
+
+    if args.update_manifest:
+        manifest = {
+            "schema_version": 2,
+            "format": "XTB20001",
+            "raw_sources": [
+                {
+                    "file": f"data/raw/{name}",
+                    "source_url": spec["url"],
+                    "size_bytes": spec["size_bytes"],
+                    "sha256": spec["sha256"],
+                    "committed_in_git": False,
+                }
+                for name, spec in SOURCES.items()
+            ],
+            "files": built_files,
+        }
+        manifest_path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+        for entry in built_files:
+            print(f"Updated {entry['file']} ({entry['size_bytes']} B, sha256={entry['sha256'][:16]}...)")
+        return
+
+    if not manifest_path.is_file():
+        print(f"ERROR: Missing pinned manifest {manifest_path}", file=sys.stderr)
+        sys.exit(1)
+
+    pinned = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pinned_by_file = {e["file"]: e for e in pinned["files"]}
+    for entry in built_files:
+        exp = pinned_by_file.get(entry["file"])
+        if exp is None:
+            print(f"ERROR: {entry['file']} not found in pinned manifest", file=sys.stderr)
+            sys.exit(1)
+        if entry["size_bytes"] != exp["size_bytes"] or entry["sha256"] != exp["sha256"]:
+            print(
+                f"ERROR: Derived fixture {entry['file']} differs from pinned manifest "
+                f"(size {entry['size_bytes']} vs {exp['size_bytes']}, "
+                f"sha256 {entry['sha256']} vs {exp['sha256']})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(f"Verified {entry['file']} ({entry['size_bytes']} B, sha256={entry['sha256'][:16]}...)")
 
 
 if __name__ == "__main__":

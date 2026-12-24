@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import platform
 import re
 import statistics
 import subprocess
@@ -278,6 +279,16 @@ def generate_chart(m5_results: dict, m4_stata: dict, ab_specs: list[dict]) -> No
     print(f"Wrote chart: {out_png} ({out_png.stat().st_size} bytes)")
 
 
+def detect_machine_label() -> str:
+    try:
+        brand = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except Exception:
+        brand = platform.machine()
+    return f"{brand} (macOS {platform.machine()})"
+
+
 def main() -> None:
     engines = [
         ("arm64", [str(ARM64_BIN)]),
@@ -286,7 +297,7 @@ def main() -> None:
         ("python", [sys.executable, str(PY_REF)]),
     ]
 
-    results = {"machine": "Apple M5 (macOS arm64)", "trials": TRIALS, "workloads": {}}
+    results = {"machine": detect_machine_label(), "trials": TRIALS, "workloads": {}}
     ab_sweep_specs: list[dict] = []
 
     for wl_name, data_rel, mode in WORKLOADS:

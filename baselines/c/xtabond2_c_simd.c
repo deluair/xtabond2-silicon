@@ -1,13 +1,14 @@
 /*
  * Matched 2x4 Register-Blocked NEON-Intrinsics C baseline for xtabond2-silicon.
  *
- * Implements the EXACT SAME micro-architecture as dist/xtabond2_arm64:
+ * Implements the same high-level algorithmic structure as dist/xtabond2_arm64:
  *   - 2x4 register-blocked 128-bit NEON FP64 SYRK (8 Q accumulators = 16 FP64 lanes)
- *     for S2 = U' U and S1 += Z_i' HZ_i
- *   - Unit-stride 128-bit NEON Givens rotations in Cyclic Jacobi symmetric pinv()
- *   - 128-bit NEON FP64 GEMM / axpy loops for ZX, WZX, A_proj, V1, Windmeijer D, V_W
+ *     for S2 = U' U and Cholesky inverse A_eq^{-1} = M' M
+ *   - 128-bit NEON FP64 axpy/dot loops (4 doubles/iter in C vs 8 doubles/iter in ARM64)
+ *     for S1 += Z_i' HZ_i, ZX, WZX, A_proj, V1, Windmeijer D, and V_W
+ *   - Unit-stride 128-bit NEON Givens rotations in equilibrated Cyclic Jacobi symmetric pinv()
  *   - Identical aligned compute timer boundary (workspace mmap BEFORE t_start)
- *   - Full input validation (fstat, overflow, firm/time bounds, duplicate/NaN/singularity guards)
+ *   - Full input validation (fstat, overflow, T >= P+2, firm/time bounds, duplicate/NaN/singularity guards)
  */
 
 #include <arm_neon.h>
@@ -173,47 +174,63 @@ static inline double neon_dot(const double *a, const double *b, size_t n_pad) {
     return vaddvq_f64(vaddq_f64(acc0, acc1));
 }
 
-/* Fast-path NEON Cholesky SPD inverse with automatic Cyclic Jacobi Moore-Penrose fallback */
+/* Scale-invariant equilibrated NEON Cholesky SPD inverse with Cyclic Jacobi fallback */
 static int sym_pinv_jacobi_neon(
     const double *A_in,
     double *A_pinv,
     double *A_work,
     double *V_T,
     double *eigvals,
+    double *scale_vec,
     size_t n,
     size_t stride
 ) {
-    double scale = 0.0;
+    int all_pos_diag = 1;
+    int any_nonzero = 0;
     for (size_t i = 0; i < n; ++i) {
-        double d = fabs(A_in[i * stride + i]);
-        if (d > scale) scale = d;
+        double d = A_in[i * stride + i];
+        if (!f64_is_finite(d)) return -1;
+        if (d > 0.0) {
+            scale_vec[i] = 1.0 / sqrt(d);
+            any_nonzero = 1;
+        } else if (d == 0.0) {
+            scale_vec[i] = 0.0;
+            all_pos_diag = 0;
+        } else {
+            scale_vec[i] = 1.0 / sqrt(-d);
+            all_pos_diag = 0;
+            any_nonzero = 1;
+        }
     }
-    if (scale == 0.0) {
+    if (!any_nonzero) {
         memset(A_pinv, 0, n * stride * sizeof(double));
         return 0;
     }
 
-    /* Fast-path Cholesky L L' in A_work */
-    double chol_tol = 1e-13 * scale;
-    int spd_ok = 1;
-    for (size_t i = 0; i < n; ++i) {
-        double *li = &A_work[i * stride];
-        memset(li, 0, stride * sizeof(double));
-        for (size_t j = 0; j < i; ++j) {
-            const double *lj = &A_work[j * stride];
-            double dot = neon_dot(li, lj, (j + 1U) & ~1U);
-            /* Note: li[j] is 0, so dot over padded even length up to j includes only 0..j-1 */
-            if (j & 1U) dot -= li[j] * lj[j];
-            double sum = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]) - dot;
-            li[j] = sum / lj[j];
+    /* Fast-path Cholesky L L' on equilibrated unit-diagonal matrix A_eq = D A D */
+    int spd_ok = all_pos_diag;
+    if (spd_ok) {
+        for (size_t i = 0; i < n; ++i) {
+            double *li = &A_work[i * stride];
+            double si = scale_vec[i];
+            memset(li, 0, stride * sizeof(double));
+            for (size_t j = 0; j < i; ++j) {
+                const double *lj = &A_work[j * stride];
+                double dot = neon_dot(li, lj, (j + 1U) & ~1U);
+                if (j & 1U) dot -= li[j] * lj[j];
+                double aij = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
+                if (!f64_is_finite(aij)) return -1;
+                double sum = aij * si * scale_vec[j] - dot;
+                li[j] = sum / lj[j];
+            }
+            double ddot = neon_dot(li, li, (i + 1U) & ~1U);
+            double diag = 1.0 - ddot;
+            if (!f64_is_finite(diag) || diag <= RCOND_TOL) {
+                spd_ok = 0;
+                break;
+            }
+            li[i] = sqrt(diag);
         }
-        double ddot = neon_dot(li, li, (i + 1U) & ~1U);
-        double diag = A_in[i * stride + i] - ddot;
-        if (!f64_is_finite(diag) || diag <= chol_tol) {
-            spd_ok = 0;
-            break;
-        }
-        li[i] = sqrt(diag);
     }
 
     if (spd_ok) {
@@ -229,21 +246,37 @@ static int sym_pinv_jacobi_neon(
         }
         memset(A_pinv, 0, n * stride * sizeof(double));
         neon_syrk_2x4(A_pinv, V_T, n, n, stride);
-        return (int)n;
+        double tr_inv = 0.0;
+        for (size_t i = 0; i < n; ++i) tr_inv += A_pinv[i * stride + i];
+        if (f64_is_finite(tr_inv) && tr_inv * (double)n < 1e12) {
+            for (size_t i = 0; i < n; ++i) {
+                double si = scale_vec[i];
+                double *row = &A_pinv[i * stride];
+                for (size_t j = 0; j < n; ++j) row[j] *= si * scale_vec[j];
+            }
+            return (int)n;
+        }
     }
 
-    /* Fallback: full NEON Cyclic Jacobi Moore-Penrose pinv */
+    /* Fallback: full NEON Cyclic Jacobi Moore-Penrose pinv on equilibrated A_eq */
+    double scale_eq = 0.0;
     for (size_t i = 0; i < n; ++i) {
+        double si = scale_vec[i];
         for (size_t j = 0; j < n; ++j) {
-            A_work[i * stride + j] = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
+            double aij = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
+            if (!f64_is_finite(aij)) return -1;
+            A_work[i * stride + j] = aij * si * scale_vec[j];
         }
         for (size_t j = n; j < stride; ++j) A_work[i * stride + j] = 0.0;
+        double ad = fabs(A_work[i * stride + i]);
+        if (ad > scale_eq) scale_eq = ad;
         memset(&V_T[i * stride], 0, stride * sizeof(double));
         V_T[i * stride + i] = 1.0;
     }
 
-    double stop_tol = 1e-15 * scale;
-    double skip_tol = 1e-16 * scale;
+    double stop_tol = 1e-15 * scale_eq;
+    double skip_tol = 1e-16 * scale_eq;
+    int converged = 0;
 
     for (int sweep = 0; sweep < JACOBI_MAX_SWEEPS; ++sweep) {
         double max_off = 0.0;
@@ -296,8 +329,12 @@ static int sym_pinv_jacobi_neon(
                 }
             }
         }
-        if (max_off <= stop_tol) break;
+        if (max_off <= stop_tol) {
+            converged = 1;
+            break;
+        }
     }
+    if (!converged) return -1;
 
     double max_eig = 0.0;
     for (size_t i = 0; i < n; ++i) {
@@ -327,7 +364,10 @@ static int sym_pinv_jacobi_neon(
         }
     }
     for (size_t r = 0; r < n; ++r) {
-        for (size_t c = n; c < stride; ++c) A_pinv[r * stride + c] = 0.0;
+        double sr = scale_vec[r];
+        double *row = &A_pinv[r * stride];
+        for (size_t c = 0; c < n; ++c) row[c] *= sr * scale_vec[c];
+        for (size_t c = n; c < stride; ++c) row[c] = 0.0;
     }
     return rank;
 }
@@ -352,7 +392,8 @@ typedef struct {
     uint32_t *diff_ts, *lev_ts, *diff_off;
     double *y_grid, *X_grid;
     double *y_i, *X_i, *Z_i, *HZ_i, *e_i;
-    double *S1, *W1, *S2, *W2, *J_work, *J_VT, *J_eig;
+    double *S1, *W1, *S2, *W2, *J_work, *J_VT, *J_eig, *J_scale;
+    size_t L_max_p, K_max_p;
     double *ZX, *WZX, *D_inner, *Zy;
     double *B_mat, *B_inv, *V1, *V2, *V_W, *D_mat, *tmpKK;
     double *A1_proj, *A2_proj, *A1_S2, *U;
@@ -463,6 +504,7 @@ static int run_spec_neon(
     size_t L = n_diff_gmm + n_lev_gmm + K_exog + n_cons;
     size_t K_pad = pad4(K);
     size_t L_pad = pad4(L);
+    if (K_pad > ws->K_max_p || L_pad > ws->L_max_p) return 2;
 
     memset(ws->S1, 0, L * L_pad * sizeof(double));
     memset(ws->ZX, 0, L * K_pad * sizeof(double));
@@ -515,7 +557,8 @@ static int run_spec_neon(
 
     if (n_diff_tot == 0 || n_firms_act < 2) return 4;
 
-    int s1_rank = sym_pinv_jacobi_neon(ws->S1, ws->W1, ws->J_work, ws->J_VT, ws->J_eig, L, L_pad);
+    int s1_rank = sym_pinv_jacobi_neon(ws->S1, ws->W1, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, L, L_pad);
+    if (s1_rank < 0) return 5;
     if (s1_rank < (int)K) return 4;
 
     /* WZX = W1 @ ZX */
@@ -538,7 +581,8 @@ static int run_spec_neon(
         }
     }
 
-    int b1_rank = sym_pinv_jacobi_neon(ws->B_mat, ws->B_inv, ws->J_work, ws->J_VT, ws->J_eig, K, K_pad);
+    int b1_rank = sym_pinv_jacobi_neon(ws->B_mat, ws->B_inv, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, K, K_pad);
+    if (b1_rank < 0) return 5;
     if (b1_rank < (int)K) return 4;
 
     /* A1_proj = B1_inv @ WZX' */
@@ -622,7 +666,7 @@ static int run_spec_neon(
             ws->V1[i * K_pad + j] = neon_dot(a1s, &ws->A1_proj[j * L_pad], L_pad);
         }
         double diag = ws->V1[i * K_pad + i];
-        out->se1[i] = (diag > 0.0) ? sqrt(diag) : 0.0;
+        out->se1[i] = (f64_is_finite(diag) && diag > 0.0) ? sqrt(diag) : f64_qnan();
     }
 
     /* Finish 1-step AR(1)/AR(2) */
@@ -636,12 +680,13 @@ static int run_spec_neon(
         }
         double den1 = ar1_d1_1 - 2.0 * d2_1 + d3_1;
         double den2 = ar2_d1_1 - 2.0 * d2_2 + d3_2;
-        out->ar1_1 = (den1 > 0.0) ? (ar1_num1 / sqrt(den1)) : f64_qnan();
-        out->ar2_1 = (den2 > 0.0) ? (ar2_num1 / sqrt(den2)) : f64_qnan();
+        out->ar1_1 = (f64_is_finite(den1) && den1 > 0.0) ? (ar1_num1 / sqrt(den1)) : f64_qnan();
+        out->ar2_1 = (f64_is_finite(den2) && den2 > 0.0) ? (ar2_num1 / sqrt(den2)) : f64_qnan();
     }
 
     /* 2-step GMM */
-    int s2_rank = sym_pinv_jacobi_neon(ws->S2, ws->W2, ws->J_work, ws->J_VT, ws->J_eig, L, L_pad);
+    int s2_rank = sym_pinv_jacobi_neon(ws->S2, ws->W2, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, L, L_pad);
+    if (s2_rank < 0) return 5;
     if (s2_rank < (int)K) return 4;
 
     for (size_t p = 0; p < L; ++p) {
@@ -662,7 +707,8 @@ static int run_spec_neon(
         }
     }
 
-    int b2_rank = sym_pinv_jacobi_neon(ws->B_mat, ws->V2, ws->J_work, ws->J_VT, ws->J_eig, K, K_pad);
+    int b2_rank = sym_pinv_jacobi_neon(ws->B_mat, ws->V2, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, K, K_pad);
+    if (b2_rank < 0) return 5;
     if (b2_rank < (int)K) return 4;
 
     for (size_t i = 0; i < K; ++i) {
@@ -682,7 +728,7 @@ static int run_spec_neon(
         out->b2[i] = val;
         b2_pad[i] = val;
         double diag = ws->V2[i * K_pad + i];
-        out->se2_unc[i] = (diag > 0.0) ? sqrt(diag) : 0.0;
+        out->se2_unc[i] = (f64_is_finite(diag) && diag > 0.0) ? sqrt(diag) : f64_qnan();
     }
 
     memset(ws->Ze2, 0, L_pad * sizeof(double));
@@ -786,7 +832,7 @@ static int run_spec_neon(
             ws->V_W[i * K_pad + j] = v2i[j] + dv2 + v2dt + dv1dt;
         }
         double diag = ws->V_W[i * K_pad + i];
-        out->se2_wc[i] = (diag > 0.0) ? sqrt(diag) : 0.0;
+        out->se2_wc[i] = (f64_is_finite(diag) && diag > 0.0) ? sqrt(diag) : f64_qnan();
     }
 
     /* Finish 2-step AR(1)/AR(2) */
@@ -800,8 +846,8 @@ static int run_spec_neon(
         }
         double den1 = ar1_d1_2 - 2.0 * d2_1 + d3_1;
         double den2 = ar2_d1_2 - 2.0 * d2_2 + d3_2;
-        out->ar1_2 = (den1 > 0.0) ? (ar1_num2 / sqrt(den1)) : f64_qnan();
-        out->ar2_2 = (den2 > 0.0) ? (ar2_num2 / sqrt(den2)) : f64_qnan();
+        out->ar1_2 = (f64_is_finite(den1) && den1 > 0.0) ? (ar1_num2 / sqrt(den1)) : f64_qnan();
+        out->ar2_2 = (f64_is_finite(den2) && den2 > 0.0) ? (ar2_num2 / sqrt(den2)) : f64_qnan();
     }
 
     strncpy(out->name, cfg->name, sizeof(out->name) - 1);
@@ -909,7 +955,7 @@ int main(int argc, char **argv) {
     uint64_t K_exog = hdr[4], N_obs = hdr[5], reserved = hdr[7];
 
     if (magic != MAGIC_U64 || reserved != 0 || G < 2 || G > 200000 ||
-        T < 4 || T > 32 || P < 1 || P > 4 || K_exog < 1 || K_exog > 64 ||
+        T < 4 || T > 32 || P < 1 || P > 4 || T < P + 2 || K_exog < 1 || K_exog > 64 ||
         N_obs < 2 || N_obs > 5000000) {
         munmap(mapped, file_size);
         return 2;
@@ -952,6 +998,7 @@ int main(int argc, char **argv) {
 
     size_t max_diff_gmm = 0;
     for (size_t t = (size_t)P + 1; t < (size_t)T; ++t) max_diff_gmm += (t - 1);
+    if (max_diff_gmm < (size_t)T - 2) max_diff_gmm = (size_t)T - 2;
     size_t L_max = max_diff_gmm + ((size_t)T - 2) + (size_t)K_exog + 1;
     size_t K_max = (size_t)P + (size_t)K_exog + 1;
     size_t L_max_p = pad4(L_max);
@@ -967,7 +1014,7 @@ int main(int argc, char **argv) {
     ws_bytes += align16(2 * (size_t)T * K_max_p * sizeof(double));
     ws_bytes += align16(2 * (size_t)T * L_max_p * sizeof(double)) * 2;
     ws_bytes += 6 * align16(L_max_p * L_max_p * sizeof(double));
-    ws_bytes += align16(L_max_p * sizeof(double)) * 7;
+    ws_bytes += align16(L_max_p * sizeof(double)) * 8;
     ws_bytes += 3 * align16(L_max_p * K_max_p * sizeof(double));
     ws_bytes += 7 * align16(K_max_p * K_max_p * sizeof(double));
     ws_bytes += 3 * align16(K_max_p * L_max_p * sizeof(double));
@@ -979,6 +1026,8 @@ int main(int argc, char **argv) {
     if (arena == MAP_FAILED) { munmap(mapped, file_size); return 6; }
 
     Workspace ws;
+    ws.L_max_p = L_max_p;
+    ws.K_max_p = K_max_p;
     uint8_t *cur = arena;
 #define CARVE(ptr, type, bytes) do { (ptr) = (type *)cur; cur += align16(bytes); } while (0)
     CARVE(ws.y_pres, uint8_t, GT);
@@ -1001,6 +1050,7 @@ int main(int argc, char **argv) {
     CARVE(ws.J_work, double, L_max_p * L_max_p * sizeof(double));
     CARVE(ws.J_VT, double, L_max_p * L_max_p * sizeof(double));
     CARVE(ws.J_eig, double, L_max_p * sizeof(double));
+    CARVE(ws.J_scale, double, L_max_p * sizeof(double));
     CARVE(ws.Zy, double, L_max_p * sizeof(double));
     CARVE(ws.Ze2, double, L_max_p * sizeof(double));
     CARVE(ws.w_vec, double, L_max_p * sizeof(double));

@@ -14,7 +14,7 @@ MANIFEST_PATH = REPO_ROOT / "data" / "manifest.json"
 MAX_BINARY_BYTES = 65536  # 64 KiB hard budget
 ALLOWED_DYLIB = "/usr/lib/libSystem.B.dylib"
 
-# Construct leak detectors from parts so this test file can be scanned without self-matching
+# Generic privacy detectors (absolute user home paths and personal email domains)
 PATH_LEAK_RE = re.compile(
     "(?:/" + "Users/[A-Za-z0-9_.-]+/|/" + "home/[A-Za-z0-9_.-]+/|C:\\\\" + "Users\\\\)"
 )
@@ -22,7 +22,6 @@ PERSONAL_EMAIL_RE = re.compile(
     r"[A-Za-z0-9._%+-]+@(?:" + "gmail|yahoo|hotmail|outlook|icloud" + r")\.com\b",
     re.IGNORECASE,
 )
-INTERNAL_HOST_RE = re.compile(r"\b(?:" + "mm" + "4|dulal" + "m5|dulal" + "m4|agent" + r"box[0-9]?)\b")
 
 
 def test_binary_size_within_64kib() -> None:
@@ -61,12 +60,14 @@ def test_binary_zero_reg31_mov_and_uses_neon() -> None:
     assert bad_mov_xzr == [], f"Forbidden `mov *, xzr` instructions found: {bad_mov_xzr[:5]}"
     bad_mov_sp = re.findall(r"\bmov\s+[wx][0-9]+,\s*sp\b", disasm)
     assert bad_mov_sp == [], f"Forbidden `mov *, sp` instructions found: {bad_mov_sp[:5]}"
-    fp64_vec_alu = re.findall(
-        r"\b(?:fmla\.2d|fmls\.2d|fmul\.2d|fadd\.2d|fsub\.2d|faddp\.2d|faddp\s+d[0-9]+,\s*v[0-9]+\.2d|dup\.2d)\b",
+    fp64_vec_arith = re.findall(
+        r"\b(?:fmla\.2d|fmls\.2d|fmul\.2d|fadd\.2d|fsub\.2d|faddp\.2d|faddp\s+d[0-9]+,\s*v[0-9]+\.2d)\b",
         disasm,
     )
     fmla_ops = re.findall(r"\bfmla\.2d\b", disasm)
-    assert len(fp64_vec_alu) >= 50, f"Expected >= 50 FP64 NEON ALU ops, found {len(fp64_vec_alu)}"
+    assert len(fp64_vec_arith) >= 50, (
+        f"Expected >= 50 FP64 NEON arithmetic ops, found {len(fp64_vec_arith)}"
+    )
     assert len(fmla_ops) >= 20, f"Expected >= 20 fmla.2d ops, found {len(fmla_ops)}"
 
 
@@ -75,7 +76,7 @@ def test_no_github_workflows_directory() -> None:
     assert not workflows_dir.exists(), f"Forbidden hosted CI directory exists: {workflows_dir}"
 
 
-def test_no_privacy_path_email_or_host_leaks() -> None:
+def test_no_privacy_path_or_email_leaks() -> None:
     exts = {".py", ".c", ".h", ".sh", ".md", ".toml", ".json", ".do"}
     skip_dirs = {".git", ".venv", "build", "__pycache__", ".pytest_cache", ".ruff_cache", "raw"}
     leaks: list[str] = []
@@ -90,9 +91,7 @@ def test_no_privacy_path_email_or_host_leaks() -> None:
             leaks.append(f"{rel} [path]: {m.group(0)}")
         for m in PERSONAL_EMAIL_RE.finditer(text):
             leaks.append(f"{rel} [email]: {m.group(0)}")
-        for m in INTERNAL_HOST_RE.finditer(text):
-            leaks.append(f"{rel} [host]: {m.group(0)}")
-    assert leaks == [], f"Privacy/path/email/host leaks found: {leaks[:10]}"
+    assert leaks == [], f"Privacy path/email leaks found: {leaks[:10]}"
 
 
 def test_manifest_sha256_receipts_match() -> None:

@@ -74,9 +74,13 @@ static inline size_t pad4(size_t n) {
 }
 
 /*
- * Fast-path Cholesky SPD inverse (A = L L', M = L^{-1}, A^{-1} = M' M) with
- * automatic fallback to Cyclic Jacobi Moore-Penrose pseudoinverse when any
- * pivot falls below 1e-11 * max_diag (rank-deficient / ill-conditioned PSD).
+ * Scale-invariant equilibrated symmetric generalized inverse:
+ *   D = diag(1/sqrt(|A_ii|)) (0 where A_ii == 0), A_eq = D A D.
+ * Fast-path Cholesky SPD inverse (A_eq = L L', M = L^{-1}, A_eq^{-1} = M' M)
+ * verified by pivot guard (diag > 1e-12) and condition bound (tr(A_eq^{-1}) * n < 1e12,
+ * proving lambda_min(A_eq) > 1e-12 * lambda_max(A_eq)), with automatic fallback to
+ * Cyclic Jacobi eigendecomposition (rcond = 1e-12) and explicit convergence verification.
+ * Returns numerical rank >= 0, or -1 on non-finite input or Jacobi non-convergence.
  */
 static int sym_pinv_jacobi(
     const double *A_in,
@@ -84,41 +88,58 @@ static int sym_pinv_jacobi(
     double *A_work,
     double *V_T,
     double *eigvals,
+    double *scale_vec,
     size_t n,
     size_t stride
 ) {
-    double scale = 0.0;
+    int all_pos_diag = 1;
+    int any_nonzero = 0;
     for (size_t i = 0; i < n; ++i) {
-        double d = fabs(A_in[i * stride + i]);
-        if (d > scale) scale = d;
+        double d = A_in[i * stride + i];
+        if (!f64_is_finite(d)) return -1;
+        if (d > 0.0) {
+            scale_vec[i] = 1.0 / sqrt(d);
+            any_nonzero = 1;
+        } else if (d == 0.0) {
+            scale_vec[i] = 0.0;
+            all_pos_diag = 0;
+        } else {
+            scale_vec[i] = 1.0 / sqrt(-d);
+            all_pos_diag = 0;
+            any_nonzero = 1;
+        }
     }
-    if (scale == 0.0) {
+    if (!any_nonzero) {
         memset(A_pinv, 0, n * stride * sizeof(double));
         return 0;
     }
 
-    /* Try fast-path Cholesky L L' in A_work */
-    double chol_tol = 1e-13 * scale;
-    int spd_ok = 1;
-    for (size_t i = 0; i < n; ++i) {
-        double *li = &A_work[i * stride];
-        for (size_t j = 0; j < i; ++j) {
-            const double *lj = &A_work[j * stride];
-            double sum = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
-            for (size_t k = 0; k < j; ++k) sum -= li[k] * lj[k];
-            li[j] = sum / lj[j];
+    /* Fast-path Cholesky on equilibrated unit-diagonal matrix A_eq = D A D */
+    int spd_ok = all_pos_diag;
+    if (spd_ok) {
+        for (size_t i = 0; i < n; ++i) {
+            double *li = &A_work[i * stride];
+            double si = scale_vec[i];
+            for (size_t j = 0; j < i; ++j) {
+                const double *lj = &A_work[j * stride];
+                double aij = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
+                if (!f64_is_finite(aij)) return -1;
+                double sum = aij * si * scale_vec[j];
+                for (size_t k = 0; k < j; ++k) sum -= li[k] * lj[k];
+                li[j] = sum / lj[j];
+            }
+            double diag = 1.0;
+            for (size_t k = 0; k < i; ++k) diag -= li[k] * li[k];
+            if (!f64_is_finite(diag) || diag <= RCOND_TOL) {
+                spd_ok = 0;
+                break;
+            }
+            li[i] = sqrt(diag);
         }
-        double diag = A_in[i * stride + i];
-        for (size_t k = 0; k < i; ++k) diag -= li[k] * li[k];
-        if (!f64_is_finite(diag) || diag <= chol_tol) {
-            spd_ok = 0;
-            break;
-        }
-        li[i] = sqrt(diag);
     }
 
     if (spd_ok) {
-        /* Compute M = L^{-1} row-by-row in V_T: M[i, 0..i-1] = (-1/L[i,i]) * sum_{k<i} L[i,k] * M[k, 0..i-1] */
+        /* Compute M = L^{-1} row-by-row in V_T */
         memset(V_T, 0, n * stride * sizeof(double));
         for (size_t i = 0; i < n; ++i) {
             const double *li = &A_work[i * stride];
@@ -131,31 +152,53 @@ static int sym_pinv_jacobi(
             }
             mi[i] = inv_d;
         }
-        /* A^{-1} = M' M */
+        /* A_eq^{-1} = M' M (upper triangle + mirror, matching ARM64/SIMD C work) */
         memset(A_pinv, 0, n * stride * sizeof(double));
         for (size_t r = 0; r < n; ++r) {
             const double *mr = &V_T[r * stride];
             for (size_t i = 0; i <= r; ++i) {
                 double mri = mr[i];
                 double *dst = &A_pinv[i * stride];
-                for (size_t j = 0; j <= r; ++j) dst[j] += mri * mr[j];
+                for (size_t j = i; j <= r; ++j) dst[j] += mri * mr[j];
             }
         }
-        return (int)n;
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t j = 0; j < i; ++j) {
+                A_pinv[i * stride + j] = A_pinv[j * stride + i];
+            }
+        }
+        /* Unified rank guarantee: tr(A_eq^{-1}) * n < 1e12 => lambda_min > 1e-12 * lambda_max */
+        double tr_inv = 0.0;
+        for (size_t i = 0; i < n; ++i) tr_inv += A_pinv[i * stride + i];
+        if (f64_is_finite(tr_inv) && tr_inv * (double)n < 1e12) {
+            for (size_t i = 0; i < n; ++i) {
+                double si = scale_vec[i];
+                double *row = &A_pinv[i * stride];
+                for (size_t j = 0; j < n; ++j) row[j] *= si * scale_vec[j];
+            }
+            return (int)n;
+        }
     }
 
-    /* Fallback: full Cyclic Jacobi symmetric eigendecomposition Moore-Penrose pinv */
+    /* Fallback: full Cyclic Jacobi symmetric eigendecomposition on equilibrated A_eq */
+    double scale_eq = 0.0;
     for (size_t i = 0; i < n; ++i) {
+        double si = scale_vec[i];
         for (size_t j = 0; j < n; ++j) {
-            A_work[i * stride + j] = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
+            double aij = 0.5 * (A_in[i * stride + j] + A_in[j * stride + i]);
+            if (!f64_is_finite(aij)) return -1;
+            A_work[i * stride + j] = aij * si * scale_vec[j];
         }
         for (size_t j = n; j < stride; ++j) A_work[i * stride + j] = 0.0;
+        double ad = fabs(A_work[i * stride + i]);
+        if (ad > scale_eq) scale_eq = ad;
         memset(&V_T[i * stride], 0, stride * sizeof(double));
         V_T[i * stride + i] = 1.0;
     }
 
-    double stop_tol = 1e-15 * scale;
-    double skip_tol = 1e-16 * scale;
+    double stop_tol = 1e-15 * scale_eq;
+    double skip_tol = 1e-16 * scale_eq;
+    int converged = 0;
 
     for (int sweep = 0; sweep < JACOBI_MAX_SWEEPS; ++sweep) {
         double max_off = 0.0;
@@ -205,8 +248,12 @@ static int sym_pinv_jacobi(
                 }
             }
         }
-        if (max_off <= stop_tol) break;
+        if (max_off <= stop_tol) {
+            converged = 1;
+            break;
+        }
     }
+    if (!converged) return -1;
 
     double max_eig = 0.0;
     for (size_t i = 0; i < n; ++i) {
@@ -237,6 +284,13 @@ static int sym_pinv_jacobi(
             for (size_t c = 0; c < n; ++c) {
                 dst[c] += s * vj[c];
             }
+        }
+    }
+    for (size_t r = 0; r < n; ++r) {
+        double sr = scale_vec[r];
+        double *dst = &A_pinv[r * stride];
+        for (size_t c = 0; c < n; ++c) {
+            dst[c] *= sr * scale_vec[c];
         }
     }
     return rank;
@@ -295,6 +349,9 @@ typedef struct {
     double *J_work;       /* L_max_p * L_max_p */
     double *J_VT;         /* L_max_p * L_max_p */
     double *J_eig;        /* L_max_p */
+    double *J_scale;      /* L_max_p */
+    size_t L_max_p;
+    size_t K_max_p;
     double *ZX;           /* L_max_p * K_max_p */
     double *Zy;           /* L_max_p */
     double *WZX;          /* L_max_p * K_max_p */
@@ -460,6 +517,7 @@ static int run_spec(
     size_t L = n_diff_gmm + n_lev_gmm + K_exog + n_cons;
     size_t K_pad = pad4(K);
     size_t L_pad = pad4(L);
+    if (K_pad > ws->K_max_p || L_pad > ws->L_max_p) return 2;
 
     memset(ws->S1, 0, L * L_pad * sizeof(double));
     memset(ws->ZX, 0, L * K_pad * sizeof(double));
@@ -521,7 +579,8 @@ static int run_spec(
     if (n_diff_tot == 0 || n_firms_act < 2) return 4;
 
     /* W1 = pinv(S1) */
-    int s1_rank = sym_pinv_jacobi(ws->S1, ws->W1, ws->J_work, ws->J_VT, ws->J_eig, L, L_pad);
+    int s1_rank = sym_pinv_jacobi(ws->S1, ws->W1, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, L, L_pad);
+    if (s1_rank < 0) return 5;
     if (s1_rank < (int)K) return 4;
 
     /* WZX = W1 @ ZX [L x K] */
@@ -548,7 +607,8 @@ static int run_spec(
         }
     }
 
-    int b1_rank = sym_pinv_jacobi(ws->B_mat, ws->B_inv, ws->J_work, ws->J_VT, ws->J_eig, K, K_pad);
+    int b1_rank = sym_pinv_jacobi(ws->B_mat, ws->B_inv, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, K, K_pad);
+    if (b1_rank < 0) return 5;
     if (b1_rank < (int)K) return 4;
 
     /* A1_proj = B1_inv @ WZX' [K x L] */
@@ -630,16 +690,21 @@ static int run_spec(
         f_act++;
     }
 
-    /* S2 = U' @ U [L x L] */
+    /* S2 = U' @ U [L x L] (upper triangle + mirror, matching ARM64 & SIMD C) */
     memset(ws->S2, 0, L * L_pad * sizeof(double));
     for (size_t f = 0; f < f_act; ++f) {
         const double *uf = &ws->U[f * L_pad];
         for (size_t p = 0; p < L; ++p) {
             double up = uf[p];
             double *s2p = &ws->S2[p * L_pad];
-            for (size_t q = 0; q < L; ++q) {
+            for (size_t q = p; q < L; ++q) {
                 s2p[q] += up * uf[q];
             }
+        }
+    }
+    for (size_t p = 0; p < L; ++p) {
+        for (size_t q = 0; q < p; ++q) {
+            ws->S2[p * L_pad + q] = ws->S2[q * L_pad + p];
         }
     }
 
@@ -663,7 +728,7 @@ static int run_spec(
             ws->V1[i * K_pad + j] = sum;
         }
         double diag = ws->V1[i * K_pad + i];
-        out->se1[i] = (diag > 0.0) ? sqrt(diag) : 0.0;
+        out->se1[i] = (f64_is_finite(diag) && diag > 0.0) ? sqrt(diag) : f64_qnan();
     }
 
     /* Finish 1-step AR(1) and AR(2) */
@@ -689,12 +754,13 @@ static int run_spec(
         }
         double den1 = ar1_d1_1 - 2.0 * d2_1 + d3_1;
         double den2 = ar2_d1_1 - 2.0 * d2_2 + d3_2;
-        out->ar1_1 = (den1 > 0.0) ? (ar1_num1 / sqrt(den1)) : f64_qnan();
-        out->ar2_1 = (den2 > 0.0) ? (ar2_num1 / sqrt(den2)) : f64_qnan();
+        out->ar1_1 = (f64_is_finite(den1) && den1 > 0.0) ? (ar1_num1 / sqrt(den1)) : f64_qnan();
+        out->ar2_1 = (f64_is_finite(den2) && den2 > 0.0) ? (ar2_num1 / sqrt(den2)) : f64_qnan();
     }
 
     /* 2-step GMM: W2 = pinv(S2) */
-    int s2_rank = sym_pinv_jacobi(ws->S2, ws->W2, ws->J_work, ws->J_VT, ws->J_eig, L, L_pad);
+    int s2_rank = sym_pinv_jacobi(ws->S2, ws->W2, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, L, L_pad);
+    if (s2_rank < 0) return 5;
     if (s2_rank < (int)K) return 4;
 
     /* WZX = W2 @ ZX */
@@ -721,7 +787,8 @@ static int run_spec(
         }
     }
 
-    int b2_rank = sym_pinv_jacobi(ws->B_mat, ws->V2, ws->J_work, ws->J_VT, ws->J_eig, K, K_pad);
+    int b2_rank = sym_pinv_jacobi(ws->B_mat, ws->V2, ws->J_work, ws->J_VT, ws->J_eig, ws->J_scale, K, K_pad);
+    if (b2_rank < 0) return 5;
     if (b2_rank < (int)K) return 4;
 
     /* A2_proj = V2 @ WZX' [K x L] */
@@ -744,7 +811,7 @@ static int run_spec(
         if (!f64_is_finite(sum)) return 5;
         out->b2[i] = sum;
         double diag = ws->V2[i * K_pad + i];
-        out->se2_unc[i] = (diag > 0.0) ? sqrt(diag) : 0.0;
+        out->se2_unc[i] = (f64_is_finite(diag) && diag > 0.0) ? sqrt(diag) : f64_qnan();
     }
 
     /* Ze2 = Zy - ZX @ b2 (exact, avoids extra firm pass before w_vec!) */
@@ -887,7 +954,7 @@ static int run_spec(
             ws->V_W[i * K_pad + j] = v2i[j] + dv2 + v2dt + dv1dt;
         }
         double diag = ws->V_W[i * K_pad + i];
-        out->se2_wc[i] = (diag > 0.0) ? sqrt(diag) : 0.0;
+        out->se2_wc[i] = (f64_is_finite(diag) && diag > 0.0) ? sqrt(diag) : f64_qnan();
     }
 
     /* Finish 2-step AR(1) and AR(2) using Windmeijer V_W */
@@ -913,8 +980,8 @@ static int run_spec(
         }
         double den1 = ar1_d1_2 - 2.0 * d2_1 + d3_1;
         double den2 = ar2_d1_2 - 2.0 * d2_2 + d3_2;
-        out->ar1_2 = (den1 > 0.0) ? (ar1_num2 / sqrt(den1)) : f64_qnan();
-        out->ar2_2 = (den2 > 0.0) ? (ar2_num2 / sqrt(den2)) : f64_qnan();
+        out->ar1_2 = (f64_is_finite(den1) && den1 > 0.0) ? (ar1_num2 / sqrt(den1)) : f64_qnan();
+        out->ar2_2 = (f64_is_finite(den2) && den2 > 0.0) ? (ar2_num2 / sqrt(den2)) : f64_qnan();
     }
 
     strncpy(out->name, cfg->name, sizeof(out->name) - 1);
@@ -1031,7 +1098,7 @@ int main(int argc, char **argv) {
     uint64_t reserved = hdr[7];
 
     if (magic != MAGIC_U64 || reserved != 0 || G < 2 || G > 200000 ||
-        T < 4 || T > 32 || P < 1 || P > 4 || K_exog < 1 || K_exog > 64 ||
+        T < 4 || T > 32 || P < 1 || P > 4 || T < P + 2 || K_exog < 1 || K_exog > 64 ||
         N_obs < 2 || N_obs > 5000000) {
         munmap(mapped, file_size);
         return 2;
@@ -1075,9 +1142,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Compute max workspace dimensions (System GMM uncollapsed upper bound) */
+    /* Compute max workspace dimensions (upper bound over both uncollapsed and collapsed specs) */
     size_t max_diff_gmm = 0;
     for (size_t t = (size_t)P + 1; t < (size_t)T; ++t) max_diff_gmm += (t - 1);
+    if (max_diff_gmm < (size_t)T - 2) max_diff_gmm = (size_t)T - 2;
     size_t L_max = max_diff_gmm + ((size_t)T - 2) + (size_t)K_exog + 1;
     size_t K_max = (size_t)P + (size_t)K_exog + 1;
     size_t L_max_p = pad4(L_max);
@@ -1101,7 +1169,7 @@ int main(int argc, char **argv) {
     ws_bytes += align16((size_t)T * sizeof(double)); /* w_d */
     ws_bytes += align16(2 * (size_t)T * sizeof(double)); /* zw_i */
     ws_bytes += 6 * align16(L_max_p * L_max_p * sizeof(double)); /* S1,W1,S2,W2,J_work,J_VT */
-    ws_bytes += align16(L_max_p * sizeof(double)); /* J_eig */
+    ws_bytes += 2 * align16(L_max_p * sizeof(double)); /* J_eig, J_scale */
     ws_bytes += 3 * align16(L_max_p * K_max_p * sizeof(double)); /* ZX,WZX,D_inner */
     ws_bytes += align16(L_max_p * sizeof(double)); /* Zy */
     ws_bytes += 7 * align16(K_max_p * K_max_p * sizeof(double)); /* B,Binv,V1,V2,VW,D,tmpKK */
@@ -1118,6 +1186,8 @@ int main(int argc, char **argv) {
     }
 
     Workspace ws;
+    ws.L_max_p = L_max_p;
+    ws.K_max_p = K_max_p;
     uint8_t *cur = arena;
 #define CARVE(ptr, type, bytes) do { (ptr) = (type *)cur; cur += align16(bytes); } while (0)
     CARVE(ws.y_pres, uint8_t, GT);
@@ -1142,6 +1212,7 @@ int main(int argc, char **argv) {
     CARVE(ws.J_work, double, L_max_p * L_max_p * sizeof(double));
     CARVE(ws.J_VT, double, L_max_p * L_max_p * sizeof(double));
     CARVE(ws.J_eig, double, L_max_p * sizeof(double));
+    CARVE(ws.J_scale, double, L_max_p * sizeof(double));
     CARVE(ws.ZX, double, L_max_p * K_max_p * sizeof(double));
     CARVE(ws.WZX, double, L_max_p * K_max_p * sizeof(double));
     CARVE(ws.D_inner, double, L_max_p * K_max_p * sizeof(double));

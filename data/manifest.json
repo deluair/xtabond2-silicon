@@ -1,6 +1,22 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "format": "XTB20001",
+  "raw_sources": [
+    {
+      "file": "data/raw/abdata.dta",
+      "source_url": "https://www.stata-press.com/data/r18/abdata.dta",
+      "size_bytes": 108002,
+      "sha256": "9c8e04dac33d01a36ce14a7071637ef88b0d900880a798993a2464f48b96fe53",
+      "committed_in_git": false
+    },
+    {
+      "file": "data/raw/nlswork.dta",
+      "source_url": "https://www.stata-press.com/data/r18/nlswork.dta",
+      "size_bytes": 958325,
+      "sha256": "fa0c8a88dcc3283688b3cbb1197752bf3dc280087b89da36c755bcf98690b98b",
+      "committed_in_git": false
+    }
+  ],
   "files": [
     {
       "file": "data/abdata.csv",
