@@ -268,6 +268,12 @@ def render_readme() -> str:
     ]
     m5_simd_min = min(simd_deficits)
     m5_simd_max = max(simd_deficits)
+    neon_q_total = binfo["fp64_vec_total"] + binfo["eor_16b"] + binfo["q_ldst"]
+    nl_sw = m5_wl["nlswork_sweep"]
+    nl_sw_arm = nl_sw["arm64"]["compute_ms"]
+    nl_sw_simd = nl_sw["c_simd"]["compute_ms"]
+    nl_sw_scal = nl_sw["c_scalar"]["compute_ms"]
+    nl_sw_py = nl_sw["python"]["compute_ms"]
 
     return f"""<div align="center">
 
@@ -437,10 +443,10 @@ python3 scripts/sync_readme.py --write
 
 > **Empirical Verdict (xtabond2-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.86×` vs matched NEON-C / LLVM).** Both NEON-C (1.17× faster) and auto-vec Scalar-C (1.14× faster) beat raw ASM on instrument-matrix GMM algebra; Rust/C captures the full 22× win over Python cleanly. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
 
-| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3 -mcpu=native`, auto-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`nlswork 8-Spec Diff/Sys GMM + Windmeijer SEs`) | **`51.20 ms`** (`1.00×`) | `43.94 ms` (**`0.86×`**) | `45.07 ms` (`0.88×`) | 1,128.5 ms (`22.0×` vs Python NumPy/Accelerate) |
-| **Binary Footprint & Imports** | **`33,147 B`**, `152` NEON/Q ops, **`0` libc/libm imports** | `51,032 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`nlswork 8-Spec Diff/Sys GMM + Windmeijer SEs`) | **`{nl_sw_arm:.2f} ms`** (`1.00×`) | `{nl_sw_simd:.2f} ms` (**`{nl_sw_simd / nl_sw_arm:.2f}×`**) | `{nl_sw_scal:.2f} ms` (`{nl_sw_scal / nl_sw_arm:.2f}×`) | {nl_sw_py:,.1f} ms (`{nl_sw_py / nl_sw_arm:.1f}×` vs Python NumPy/Accelerate) |
+| **Binary Footprint & Imports** | **`{size_bytes_str} B`**, `{neon_q_total}` NEON/Q ops, **`0` libc/libm imports** | `51,024 B` (`clang`/LLVM; same backend as `rustc`) | `50,856 B` (`libc`/`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
