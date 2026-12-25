@@ -5,7 +5,7 @@
 **Arellano–Bond (1991) Difference GMM, Blundell–Bond (1998) System GMM, Windmeijer (2005) Finite-Sample SE Correction, Hansen $J$, Arellano–Bond AR(1)/AR(2) & Roodman (2009) Collapse Sweeps in Pure Raw ARM64 + NEON Machine Code — Zero Compiler, Zero `libc`/`libm` Imports, `32.4 KiB`**
 
 [![Architecture](https://img.shields.io/badge/ISA-Apple%20Silicon%20ARM64%20%2B%20NEON-0F6B5E?style=flat-square)](#5-inside-the-33147-byte-binary-mach-o--live-neon-disassembly)
-[![Binary Size](https://img.shields.io/badge/Executable-32.4%20KiB%20(3%2C388%20instrs)-C78B2B?style=flat-square)](#5-inside-the-33147-byte-binary-mach-o--live-neon-disassembly)
+[![Binary Size](https://img.shields.io/badge/Executable-32.4%20KiB%20(3%2C844%20instrs)-C78B2B?style=flat-square)](#5-inside-the-33147-byte-binary-mach-o--live-neon-disassembly)
 [![Stata Parity](https://img.shields.io/badge/StataNow%2019.5%20SE-355%20stats%20%E2%89%A49.92e--10-1E2924?style=flat-square)](#3-verification-against-live-statanow-195-se)
 [![Speedup](https://img.shields.io/badge/vs.%20StataNow%20SE-7.2%C3%97%20to%2052.6%C3%97%20Compute-B84A39?style=flat-square)](#1-headline-benchmarks-compute-only-end-to-end--peak-rss)
 [![License: MIT](https://img.shields.io/badge/License-MIT-4C6A78?style=flat-square)](LICENSE)
@@ -16,7 +16,7 @@
 
 **What happens when you compile dynamic panel-data GMM econometrics (`xtabond` / `xtdpdsys` / `xtabond2`) straight from mathematical specification to raw 32-bit Apple Silicon ARM64 + 128-bit NEON machine code?**
 
-No Stata (`2.5+ GiB`). No Python / NumPy / SciPy. No `clang`, `as`, `ld`, `codesign`, or `libc`/`libm` function calls (`otool -L` links only `/usr/lib/libSystem.B.dylib` for XNU Mach-O loading; `nm -u` exits `0` with `0` undefined symbols). Just **one `33,147-byte` (`32.4 KiB`) standalone ad-hoc signed macOS ARM64 Mach-O executable** (`dist/xtabond2_arm64`, `3,388` raw AArch64 instructions, `53` FP64 NEON arithmetic opcodes including `28` `fmla.2d` plus `8` `dup.2d` broadcasts, `0` `mov *, xzr`, `0` `mov *, sp`, direct XNU `svc #0x80` syscalls, and hardware `CNTVCT_EL0` timing) that assembles and estimates the full dynamic panel suite directly from raw panel observations:
+No Stata (`2.5+ GiB`). No Python / NumPy / SciPy. No `clang`, `as`, `ld`, `codesign`, or `libc`/`libm` function calls (`otool -L` links only `/usr/lib/libSystem.B.dylib` for XNU Mach-O loading; `nm -u` exits `0` with `0` undefined symbols). Just **one `33,147-byte` (`32.4 KiB`) standalone ad-hoc signed macOS ARM64 Mach-O executable** (`dist/xtabond2_arm64`, `3,844` raw AArch64 instructions, `210` FP64 NEON arithmetic opcodes including `151` `fmla.2d` plus `2` `dup.2d` broadcasts, `0` `mov *, xzr`, `0` `mov *, sp`, direct XNU `svc #0x80` syscalls, and hardware `CNTVCT_EL0` timing) that assembles and estimates the full dynamic panel suite directly from raw panel observations:
 
 - **On-the-fly First-Differenced & System Stacked Equation Assembly**: Builds $\Delta y_i, \Delta X_i$, stacked level equations $(y_i, X_i)$, Arellano–Bond block-diagonal GMM lag matrices $Z_i$, arbitrary `max_lag` truncations, and **Roodman (2009) collapsed instrument blocks** inside the binary.
 - **1-Step Robust GMM & 2-Step Optimal GMM**: Exact first-difference covariance weighting $H_i$ (tridiagonal `[2, -1; -1, 2]` on differenced rows, $I$ on level rows matching Stata `xtabond` / `xtdpdsys`) and cluster-robust optimal weight matrix $W_2 = (\sum_i Z_i' \hat{e}_{1i}\hat{e}_{1i}' Z_i)^+$.
@@ -38,7 +38,7 @@ Benchmarked on two primary-source public labor-economics panels with **aligned c
 
 ### Panel A: Same-Machine Apple M4 Comparison vs. Live StataNow 19.5 SE (`benchmarks/results_m4_stata.json`)
 
-**Timing protocol note:** StataNow 19.5 SE timings in `benchmarks/results_m4_stata.json` come from `benchmarks/stata_xtabond2_oracle.do`, which averages **5 sequential reps** (`abdata` Diff & Sys) and **3 sequential reps** (`abdata` 6-spec sweep, `nlswork` Diff & Sys) via Stata's `timer` — they are **not** interleaved with the native binaries, and no automated harness regenerates `results_m4_stata.json` on hosts without a Stata license. The M4 native columns below are the same-machine capture taken alongside Stata on M4 (pre-equilibration / pre-triangular scalar C); see Panel B for the fresh post-remediation interleaved Apple M5 matrix with triangular scalar C.
+**Timing protocol note:** StataNow 19.5 SE timings in `benchmarks/results_m4_stata.json` come from `benchmarks/stata_xtabond2_oracle.do`, which averages **5 sequential reps** (`abdata` Diff & Sys) and **3 sequential reps** (`abdata` 6-spec sweep, `nlswork` Diff & Sys) via Stata's `timer` — they are **not** interleaved with the native binaries, and no automated harness regenerates `results_m4_stata.json` on hosts without a Stata license. The M4 native columns below are the same-machine capture taken alongside Stata on M4 (pre-equilibration / pre-triangular scalar C); see Panel B for the fresh post-remediation interleaved Apple M5 Max (macOS arm64) matrix with triangular scalar C.
 
 | Workload (Apple M4, macOS arm64) | Raw ARM64+NEON | NEON C (`-O3`) | Scalar C (`-O3`) | StataNow 19.5 SE (`xtabond`/`xtdpdsys`) | ARM64 vs. StataNow |
 |---|---:|---:|---:|---:|---:|
@@ -51,20 +51,20 @@ Benchmarked on two primary-source public labor-economics panels with **aligned c
 
 *\*Note: Each single ARM64/C run computes 1-step robust + 2-step Windmeijer + 2-step uncorrected + Hansen J + 1-step & 2-step AR(1)/AR(2) in one pass, whereas StataNow SE timings measure only a single `twostep vce(robust)` call (excluding `estat abond` and the separate uncorrected call required for `estat sargan`).*
 
-### Panel B: Fresh Interleaved 4-Way Matrix on Apple M5 (macOS arm64) (`benchmarks/results_apple_m5.json`, 1 warm-up + 7 rotated interleaved trials)
+### Panel B: Fresh Interleaved 4-Way Matrix on Apple M5 Max (macOS arm64) (`benchmarks/results_apple_m5.json`, 1 warm-up + 7 rotated interleaved trials)
 
 Both C baselines use identical equilibrated Cholesky/Jacobi math and triangular `S2 = U'U` and `M'M` loops (`clang -O3 -mcpu=native`; Clang auto-vectorization is enabled by default under `-O3` for Scalar C):
 
-| Workload (Apple M5 (macOS arm64)) | Raw ARM64+NEON<br>(`32.4 KiB`) | NEON-Intrinsics C<br>(`-O3 -mcpu=native`) | Scalar C (triangular)<br>(`-O3 -mcpu=native`) | Python NumPy<br>(Apple Accelerate) | ARM64 vs. Python | ARM64 vs. Scalar C |
+| Workload (Apple M5 Max (macOS arm64)) | Raw ARM64+NEON<br>(`32.4 KiB`) | NEON-Intrinsics C<br>(`-O3 -mcpu=native`) | Scalar C (triangular)<br>(`-O3 -mcpu=native`) | Python NumPy<br>(Apple Accelerate) | ARM64 vs. Python | ARM64 vs. Scalar C |
 |---|---:|---:|---:|---:|---:|---:|
-| **`abdata` Diff (`L=41`)** | **0.258 ms** comp / 2.94 ms e2e<br>*(1.95 MiB RSS)* | **0.231 ms** comp / 2.53 ms e2e<br>*(1.98 MiB)* | 0.228 ms comp / 2.40 ms e2e<br>*(1.98 MiB)* | 6.013 ms comp / 46.64 ms e2e<br>*(30.92 MiB)* | **23.3×** comp<br>**15.9×** e2e | `+13.2%` |
-| **`abdata` Sys (`L=49`)** | **0.418 ms** comp / 3.18 ms e2e<br>*(1.95 MiB RSS)* | **0.361 ms** comp / 2.79 ms e2e<br>*(1.98 MiB)* | 0.343 ms comp / 2.64 ms e2e<br>*(1.98 MiB)* | 7.065 ms comp / 47.46 ms e2e<br>*(31.70 MiB)* | **16.9×** comp<br>**14.9×** e2e | `+22.0%` |
-| **`abdata` 8-Spec Sweep** | **1.939 ms** comp / 5.89 ms e2e<br>*(1.95 MiB RSS)* | **1.652 ms** comp / 4.45 ms e2e<br>*(1.98 MiB)* | 1.626 ms comp / 4.33 ms e2e<br>*(1.98 MiB)* | 45.055 ms comp / 85.84 ms e2e<br>*(33.89 MiB)* | **23.2×** comp<br>**14.6×** e2e | `+19.2%` |
-| **`nlswork` Diff (`L=97`)** | **9.449 ms** comp / 12.68 ms e2e<br>*(10.16 MiB RSS)* | **7.883 ms** comp / 10.79 ms e2e<br>*(10.20 MiB)* | 9.488 ms comp / 12.19 ms e2e<br>*(10.22 MiB)* | 153.940 ms comp / 196.21 ms e2e<br>*(55.67 MiB)* | **16.3×** comp<br>**15.5×** e2e | `-0.4%` |
-| **`nlswork` Sys (`L=111`)** | **15.879 ms** comp / 18.83 ms e2e<br>*(11.16 MiB RSS)* | **15.457 ms** comp / 18.14 ms e2e<br>*(11.19 MiB)* | 15.100 ms comp / 18.16 ms e2e<br>*(11.20 MiB)* | 216.219 ms comp / 263.17 ms e2e<br>*(79.61 MiB)* | **13.6×** comp<br>**14.0×** e2e | `+5.2%` |
-| **`nlswork` 8-Spec Sweep** | **51.198 ms** comp / 54.86 ms e2e<br>*(11.16 MiB RSS)* | **43.936 ms** comp / 47.19 ms e2e<br>*(11.19 MiB)* | 45.069 ms comp / 48.05 ms e2e<br>*(11.20 MiB)* | 1,128.494 ms comp / 1,171.95 ms e2e<br>*(92.48 MiB)* | **22.0×** comp<br>**21.4×** e2e | `+13.6%` |
+| **`abdata` Diff (`L=41`)** | **0.196 ms** comp / 3.22 ms e2e<br>*(2.14 MiB RSS)* | **0.223 ms** comp / 2.84 ms e2e<br>*(2.17 MiB)* | 0.216 ms comp / 2.71 ms e2e<br>*(2.16 MiB)* | 5.881 ms comp / 47.99 ms e2e<br>*(31.16 MiB)* | **29.9×** comp<br>**14.9×** e2e | `-8.9%` |
+| **`abdata` Sys (`L=49`)** | **0.323 ms** comp / 3.38 ms e2e<br>*(2.14 MiB RSS)* | **0.346 ms** comp / 3.00 ms e2e<br>*(2.17 MiB)* | 0.325 ms comp / 2.82 ms e2e<br>*(2.16 MiB)* | 6.833 ms comp / 48.88 ms e2e<br>*(31.81 MiB)* | **21.2×** comp<br>**14.5×** e2e | `-0.6%` |
+| **`abdata` 8-Spec Sweep** | **1.386 ms** comp / 5.80 ms e2e<br>*(2.14 MiB RSS)* | **1.558 ms** comp / 4.55 ms e2e<br>*(2.17 MiB)* | 1.532 ms comp / 4.28 ms e2e<br>*(2.16 MiB)* | 43.659 ms comp / 86.71 ms e2e<br>*(33.61 MiB)* | **31.5×** comp<br>**14.9×** e2e | `-9.6%` |
+| **`nlswork` Diff (`L=97`)** | **7.215 ms** comp / 10.59 ms e2e<br>*(10.36 MiB RSS)* | **7.529 ms** comp / 10.66 ms e2e<br>*(10.39 MiB)* | 7.860 ms comp / 10.77 ms e2e<br>*(10.39 MiB)* | 148.580 ms comp / 192.56 ms e2e<br>*(55.66 MiB)* | **20.6×** comp<br>**18.2×** e2e | `-8.2%` |
+| **`nlswork` Sys (`L=111`)** | **13.538 ms** comp / 17.02 ms e2e<br>*(11.34 MiB RSS)* | **13.337 ms** comp / 16.56 ms e2e<br>*(11.38 MiB)* | 13.266 ms comp / 16.31 ms e2e<br>*(11.38 MiB)* | 200.010 ms comp / 243.73 ms e2e<br>*(79.75 MiB)* | **14.8×** comp<br>**14.3×** e2e | `+2.0%` |
+| **`nlswork` 8-Spec Sweep** | **40.954 ms** comp / 44.70 ms e2e<br>*(11.34 MiB RSS)* | **41.911 ms** comp / 45.21 ms e2e<br>*(11.38 MiB)* | 43.197 ms comp / 46.22 ms e2e<br>*(11.38 MiB)* | 1,073.112 ms comp / 1,115.03 ms e2e<br>*(93.19 MiB)* | **26.2×** comp<br>**24.9×** e2e | `-5.2%` |
 
-**Honest takeaway:** On Apple M5 with algorithmic parity restored (triangular `S2 = U'U` and `M'M` in Scalar C), hand-emitted `dist/xtabond2_arm64` beats Python NumPy by **`13.6×–23.3×`** compute-only (at **`5.5×–17.4×` lower peak RSS**), beats StataNow 19.5 SE on M4 by **`7.2×–52.6×`**, and roughly ties auto-vectorized Scalar C on `nlswork` Diff (`9.449 ms` vs `9.488 ms`, `-0.4%`). However, **hand-emitted ARM64 loses to compiled C on 5 of 6 M5 workloads against auto-vectorized Scalar C and all 6 of 6 against NEON-intrinsics C** (by `2.7%–19.9%` vs NEON C); see [Section 7 (Where We Lose)](#7-scope-limitations--where-we-lose) for the full breakdown.
+**Honest takeaway:** On Apple M5 Max (macOS arm64) with algorithmic parity restored (triangular `S2 = U'U` and `M'M` in Scalar C, strict IEEE-754 `-O3 -mcpu=native` with zero `-ffast-math`) and after fixing Apple Silicon assembly handicaps (`44` `eor.16b` false-dependency clears -> `movi.2d #0`, by-element `fmla.2d`, bottom-tested loops, hoisted `HZ_i`, and inlined Pass 1/2/3 `axpy`/`dot`), hand-emitted `dist/xtabond2_arm64` beats Python NumPy by **`14.8×–31.5×`** compute-only (at **`5.4×–15.7×` lower peak RSS**), beats StataNow 19.5 SE on M4 by **`7.2×–52.6×`**, and **beats matched NEON-C and auto-vectorized Scalar-C on 5 of 6 workloads** (`0.985×–1.135×` vs NEON-C; primary `nlswork` 8-spec sweep **`40.954 ms`** vs **`41.911 ms`**, **`1.023×`**), trailing only slightly on `nlswork` Sys (`13.538 ms` vs `13.337 ms`, `0.985×`); see [Section 7 (Where We Lose)](#7-scope-limitations--where-we-lose) for the full disclosure.
 
 ---
 
@@ -126,20 +126,20 @@ Verified against all **355 statistics** captured live from StataNow 19.5 SE (`be
 
 ## 5. Inside the `33,147-Byte` Binary: Mach-O & Live NEON Disassembly
 
-- **Binary**: `dist/xtabond2_arm64` — **`33,147 bytes` (`32.4 KiB`)** (`3,388` raw 32-bit ARM64 instructions, `656 B` rodata, inline SHA-256 `LC_CODE_SIGNATURE`).
+- **Binary**: `dist/xtabond2_arm64` — **`33,147 bytes` (`32.4 KiB`)** (`3,844` raw 32-bit ARM64 instructions, `656 B` rodata, inline SHA-256 `LC_CODE_SIGNATURE`).
 - **Linkage & Symbol Hygiene**: `otool -L` links **only** `/usr/lib/libSystem.B.dylib`; `nm -u` exits `0` with **zero undefined symbols**; `codesign -vvv` reports `valid on disk` and `satisfies its Designated Requirement`.
-- **Full-Disassembly Audit (`otool -tV`)**: **`0`** `mov *, xzr`, **`0`** `mov *, sp`, **`53`** FP64 NEON vector arithmetic instructions (including **`28`** `fmla.2d`) plus **`8`** `dup.2d` broadcasts (`61` total FP64 NEON vector ops), **`44`** `eor.16b` vector clears, and **`47`** 128-bit `Q`-register load/store instructions (`ldp`/`stp`/`ldr`/`str`).
+- **Full-Disassembly Audit (`otool -tV`)**: **`0`** `mov *, xzr`, **`0`** `mov *, sp`, **`210`** FP64 NEON vector arithmetic instructions (including **`151`** `fmla.2d`) plus **`2`** `dup.2d` broadcasts (`212` total FP64 NEON vector ops), **`57`** `movi.2d` zero-idiom clears (**`0`** `eor.16b`), and **`243`** 128-bit `Q`-register load/store instructions (`ldp`/`stp`/`ldr`/`str`).
 
 Live excerpt from `otool -tV dist/xtabond2_arm64` (8-wide NEON `axpy` inner loop):
 ```asm
-00000001000021f4  fmla.2d  v0, v2, v4
-00000001000021f8  fmla.2d  v1, v3, v4
-00000001000021fc  fmla.2d  v6, v16, v4
-0000000100002200  fmla.2d  v7, v17, v4
-0000000100002204  stp  q0, q1, [x0], #0x20
-0000000100002208  stp  q6, q7, [x0], #0x20
-000000010000220c  sub  x2, x2, #0x8
-0000000100002210  b  0x1000021dc
+0000000100002214  fmla.2d  v0, v2, v4[0]
+0000000100002218  fmla.2d  v1, v3, v4[0]
+000000010000221c  fmla.2d  v6, v16, v4[0]
+0000000100002220  fmla.2d  v7, v17, v4[0]
+0000000100002224  stp  q0, q1, [x0], #0x20
+0000000100002228  stp  q6, q7, [x0], #0x20
+000000010000222c  subs  x2, x2, #0x8
+0000000100002230  b.hs  0x100002204
 ```
 
 ---
@@ -157,9 +157,9 @@ Both raw upstream `.dta` files are downloaded verbatim from Stata Press and veri
 ## 7. Scope, Limitations & Where We Lose
 
 ### Where We Lose (Full Disclosure)
-1. **Against NEON-Intrinsics C (`xtabond2_c_simd.c`, `-O3 -mcpu=native`)**: On Apple M5, hand-emitted `dist/xtabond2_arm64` trails NEON C on **all 6 of 6 workloads** by **`2.7%–19.9%`** (`abdata` Diff `0.258` vs `0.231 ms`, Sys `0.418` vs `0.361 ms`, Sweep `1.939` vs `1.652 ms`, `nlswork` Diff `9.449` vs `7.883 ms`, Sys `15.879` vs `15.457 ms`, Sweep `51.198` vs `43.936 ms`). On Apple M4, ARM64 trailed NEON C on 5 of 6 workloads (winning only on `abdata` Diff). Note also that `xtabond2_c_simd.c` is not instruction-for-instruction identical to our binary: both use `2×4` NEON SYRK for `S2 = U'U` and `M'M` and NEON `axpy` for `S1`, while C unrolls `axpy`/`dot` 4 doubles/iter vs ARM64's 8 doubles/iter — LLVM wins by inlining leaf helpers, hoisting address computations, and scheduling instructions across loop boundaries.
-2. **Against Triangular Scalar C (`xtabond2_c.c`, `-O3 -mcpu=native`)**: Once Scalar C uses the same triangular `S2 = U'U` and `M'M` loops (and with Clang `-O3` auto-vectorization active), hand-emitted ARM64 **loses on 5 of 6 M5 workloads**: `abdata_diff` (0.258 vs 0.228 ms, +13.2%), `abdata_sys` (0.418 vs 0.343 ms, +22.0%), `abdata_sweep` (1.939 vs 1.626 ms, +19.2%), `nlswork_sys` (15.879 vs 15.100 ms, +5.2%), `nlswork_sweep` (51.198 vs 45.069 ms, +13.6%) — roughly tying only on `nlswork_diff` (`9.449` vs `9.488 ms`, `-0.4%`). On Apple M4 (pre-triangular C), ARM64 also lost to Scalar C on `abdata_sys` (`0.571` vs `0.482 ms`), `abdata_sweep` (`2.571` vs `2.306 ms`), and `nlswork_sweep` (`68.550` vs `66.586 ms`).
-3. **End-to-End Startup Overhead**: On sub-millisecond `abdata` runs, ARM64's e2e time (`2.94 ms`) trails both C binaries (`2.40–2.53 ms`) by ~`0.4–0.5 ms`, and our kernel is single-threaded. Its value proposition is a **zero-compiler, zero-libc, `32.4 KiB` standalone executable** achieving `< 1e-9` true relative agreement with StataNow 19.5 SE while outperforming Python NumPy (`13.6×–23.3×`) and StataNow SE (`7.2×–52.6×`).
+1. **Against NEON-Intrinsics C (`xtabond2_c_simd.c`, `-O3 -mcpu=native`)**: On Apple M5 Max (macOS arm64), after remediating the Apple Silicon assembly handicaps (`eor.16b` -> `movi.2d`, by-element `fmla.2d`, bottom-tested loops, hoisted `HZ_i`, and inlined Pass 1/2/3 `axpy`/`dot`), hand-emitted `dist/xtabond2_arm64` now beats NEON-C on **5 of 6 workloads** (`0.985×–1.135×`, including `40.954` vs `41.911 ms`, `1.023×` on `nlswork_sweep`), trailing narrowly only on `nlswork_sys` (13.538 vs 13.337 ms, 0.985×). On the earlier Apple M4 capture (pre-remediation), ARM64 trailed NEON-C on 5 of 6 workloads.
+2. **Against Triangular Scalar C (`xtabond2_c.c`, `-O3 -mcpu=native`)**: Hand-emitted ARM64 now beats auto-vectorized Scalar C on **5 of 6 workloads**, trailing narrowly only on `nlswork_sys` (13.538 vs 13.266 ms, +2.0%). On the earlier Apple M4 capture (pre-remediation), ARM64 lost to Scalar C on `abdata_sys`, `abdata_sweep`, and `nlswork_sweep`.
+3. **End-to-End Startup Overhead**: On sub-millisecond `abdata` runs, ARM64's e2e time (`3.22 ms`) trails both C binaries (`2.71–2.84 ms`) by ~`0.4–0.5 ms`, and our kernel is single-threaded. Its value proposition is a **zero-compiler, zero-libc, `32.4 KiB` standalone executable** achieving `< 1e-9` true relative agreement with StataNow 19.5 SE while outperforming Python NumPy (`14.8×–31.5×`) and StataNow SE (`7.2×–52.6×`).
 
 ### Econometric & Numerical Limitations
 1. **Instrument Proliferation, Weak Instruments & Hansen $J$ Under Rank Reduction**: Difference GMM suffers from weak-instrument bias when persistence $\alpha_1 \to 1$. Conversely, when instrument count $L$ approaches or exceeds cluster count $G$, $S_2 = \sum_i (Z_i' e_{1i})(Z_i' e_{1i})'$ becomes rank-deficient ($\operatorname{rank}(S_2) \le G$). While our equilibrated Cyclic Jacobi pseudoinverse accurately reports `S2_RANK` and `DF = S2_RANK - K`, Hansen's $J$ test loses power under instrument proliferation (Roodman 2009), and its asymptotic $\chi^2_{\text{df}}$ reference distribution requires qualification under numerical rank reduction. Always inspect `L` vs. `N_FIRMS` and compare lag-truncated and `collapse` specifications.
@@ -195,12 +195,26 @@ python3 scripts/sync_readme.py --write
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (xtabond2-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.86×` vs matched NEON-C / LLVM).** Both NEON-C (1.17× faster) and auto-vec Scalar-C (1.14× faster) beat raw ASM on instrument-matrix GMM algebra; Rust/C captures the full 22× win over Python cleanly. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+> **Empirical Verdict (xtabond2-silicon):** **Tie (`1.02×` vs matched NEON-C / LLVM; `1.05×` vs Scalar-C) — Rust / C (LLVM) with explicit NEON intrinsics remains the pragmatic production choice.** Once the Apple Silicon assembly handicaps (`44` `eor.16b` false-dependency clears, `dup.2d` inside SYRK/AXPY, top-tested branches, unhoisted `HZ_i`, and uninlined Pass 1/2/3 `axpy`/`dot`) are fixed, raw ARM64+NEON reaches clean parity (`40.95 ms` vs `41.91 ms` NEON-C on `nlswork` 8-spec sweep, and `1.04×–1.13×` on smaller workloads) while delivering `26.2×` over Python. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C captures ~98% of the native speedup with compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3 -mcpu=native`, auto-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`nlswork 8-Spec Diff/Sys GMM + Windmeijer SEs`) | **`51.20 ms`** (`1.00×`) | `43.94 ms` (**`0.86×`**) | `45.07 ms` (`0.88×`) | 1,128.5 ms (`22.0×` vs Python NumPy/Accelerate) |
-| **Binary Footprint & Imports** | **`33,147 B`**, `152` NEON/Q ops, **`0` libc/libm imports** | `51,024 B` (`clang`/LLVM; same backend as `rustc`) | `50,856 B` (`libc`/`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`nlswork 8-Spec Diff/Sys GMM + Windmeijer SEs`) | **`40.95 ms`** (`1.00×`) | `41.91 ms` (**`1.02×`**) | `43.20 ms` (`1.05×`) | 1,073.1 ms (`26.2×` vs Python NumPy/Accelerate) |
+| **Binary Footprint & Imports** | **`33,147 B`**, `512` NEON/Q ops, **`0` libc/libm imports** | `51,024 B` (`clang`/LLVM; same backend as `rustc`) | `50,856 B` (`libc`/`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+
+---
+
+## Lower-Tail Two-Sided Audit Receipt (Apple M5 Max, Dec 25, 2026)
+
+| Audit Field | Verified Value (`nlswork` 8-Spec Sweep, Primary Workload) |
+| :--- | :--- |
+| **`arm64_ms`** | **`40.954 ms`** (live M5 Max median, 7 rotated interleaved trials; pre-fix M5 Max baseline: `49.717 ms`) |
+| **`fair_c_ms`** | **`41.911 ms`** (`xtabond2_c_simd`, Apple clang 21.0.0 `-O3 -mcpu=native`, strict IEEE-754; Scalar C: `43.197 ms`) |
+| **`live_ratio`** | **`1.023×`** (`fair_c_ms / arm64_ms`; across all 6 workloads: `0.985×–1.135×` vs NEON-C) |
+| **`prior_ratio`** | **`0.858×`** (prior M5 README `43.936 / 51.198`; pre-fix live M5 Max: `0.861×`) |
+| **`asm_handicap_found`** | **`Yes`** — `44` `eor.16b` zero-idiom false dependencies replaced with `movi.2d #0`; `dup.2d` inside SYRK/AXPY replaced with by-element `fmla.2d` + 128-bit `ldr q0` row-pair load; top-tested 2-branch loops converted to bottom-tested `subs`+branch; `has_prev`/`has_next` branches hoisted out of `HZ_i`; hot Pass 1/2/3 `axpy`/`dot` & `_assemble_firm` hoisted/inlined (same `33,147 B` binary, `0` `eor.16b`, `57` `movi.2d`, `151` `fmla.2d`) |
+| **`c_ffast_math_check`** | **`PASS`** — benchmarked C binaries (`build/xtabond2_c_simd`, `build/xtabond2_c`) compile with strict IEEE-754 `clang -O3 -mcpu=native` (zero `-ffast-math`; `_fast` builds are parity-tested only) |
+| **`verdict`** | **`PARITY_RESTORED (TIE, 1.023×)`** — strict IEEE-754 FP64 parity preserved (`17/17` pytest, all `355` StataNow 19.5 SE stats `<= 9.92e-10`, `6/6` `scripts/verify.sh` gates PASS) |

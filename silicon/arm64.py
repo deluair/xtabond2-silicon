@@ -747,6 +747,10 @@ class Arm64Asm:
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
 
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (Apple Silicon zero-idiom 128-bit vector clear; breaks dep chains)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""
         self.emit(0x4E020C00 | (_check_reg(rn) << 5) | _check_reg(vd))
@@ -819,6 +823,17 @@ class Arm64Asm:
     def fmla_2d(self, vd: int, vn: int, vm: int) -> None:
         """FMLA Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-accumulate)."""
         self.emit(0x4E60CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmla_2d_elem(self, vd: int, vn: int, vm: int, lane: int = 0) -> None:
+        """FMLA Vd.2D, Vn.2D, Vm.D[lane] (2-wide FP64 SIMD by-element FMA, zero dup overhead)."""
+        assert lane in (0, 1)
+        self.emit(
+            0x4FC01000
+            | (_check_reg(vm) << 16)
+            | (lane << 11)
+            | (_check_reg(vn) << 5)
+            | _check_reg(vd)
+        )
 
     def fsqrt_2d(self, vd: int, vn: int) -> None:
         """FSQRT Vd.2D, Vn.2D"""

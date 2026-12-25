@@ -265,8 +265,9 @@ def generate_chart(m5_results: dict, m4_stata: dict, ab_specs: list[dict]) -> No
     fig.text(
         0.5,
         0.01,
-        "*abdata 8-Spec Sweep runs 8 specs (incl. Roodman collapse) in ARM64/C/Python vs 6 uncollapsed "
-        "specs in StataNow SE (M4). ARM64/C/Python measured on Apple M5 via 7 rotated interleaved trials.",
+        f"*abdata 8-Spec Sweep runs 8 specs (incl. Roodman collapse) in ARM64/C/Python vs 6 uncollapsed "
+        f"specs in StataNow SE (M4). ARM64/C/Python measured on {m5_results['machine']} via "
+        f"{m5_results['trials']} rotated interleaved trials.",
         ha="center",
         fontsize=8.2,
         color="#475569",
